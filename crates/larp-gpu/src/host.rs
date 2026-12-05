@@ -11846,6 +11846,16 @@ impl Plots {
     }
 }
 
+/// The build of the program, for the window's caption ([`name_build`]).
+static BUILD: OnceLock<&'static str> = OnceLock::new();
+
+/// Names the build that runs, which the caption then shows after `larp`:
+/// what a window on the screen is can be read off it. The front end knows
+/// the name (`apps/larp` `stamp.rs`); set before the title starts.
+pub fn name_build(build: &'static str) {
+    let _ = BUILD.set(build);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -12238,7 +12248,8 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let build = BUILD.get().map(|build| format!(" ({build})")).unwrap_or_default();
+        let text = format!(" | larp{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

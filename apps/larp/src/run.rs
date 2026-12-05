@@ -18,6 +18,10 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Which larp this is, ahead of everything a log holds, and in the
+    // window's caption.
+    println!("larp           {}", crate::stamp::SHORT);
+    larp_hle::name_build(crate::stamp::SHORT);
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;

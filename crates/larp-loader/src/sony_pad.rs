@@ -216,9 +216,11 @@ fn rumble_gain() -> f32 {
     *GAIN
 }
 
+/// A number out of range takes the nearest end of it (so `0` is 0.5, not the
+/// default); anything that is not a number is the default.
 fn parse_rumble_gain(text: Option<&str>) -> f32 {
     text.and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
+        .filter(|v| !v.is_nan())
         .unwrap_or(1.0)
         .clamp(0.5, 8.0)
 }
@@ -293,6 +295,18 @@ pub fn read_state() -> Option<HidPadState> {
     } else {
         None
     }
+}
+
+/// The state of the DualSense slot 0 is read from, or `None` when slot 0 is
+/// served by anything else. This is [`read_state`]'s test (a report within
+/// the last 3 seconds), the one `gameinput`'s Sony source routes slot 0 by:
+/// a DualSense that is open but has gone quiet does not count, as
+/// [`active_kind`] alone would have it.
+pub fn live_dualsense() -> Option<HidPadState> {
+    if active_kind() != Some(PadKind::DualSense) {
+        return None;
+    }
+    read_state()
 }
 
 pub fn set_rumble(low: u8, high: u8) {
@@ -1219,7 +1233,10 @@ mod tests {
         assert_eq!(parse_rumble_gain(Some(" 2 ")), 2.0);
         assert_eq!(parse_rumble_gain(Some("0.1")), 0.5);
         assert_eq!(parse_rumble_gain(Some("100")), 8.0);
-        assert_eq!(parse_rumble_gain(Some("-1")), 1.0);
+        assert_eq!(parse_rumble_gain(Some("0")), 0.5);
+        assert_eq!(parse_rumble_gain(Some("-1")), 0.5);
+        assert_eq!(parse_rumble_gain(Some("inf")), 8.0);
+        assert_eq!(parse_rumble_gain(Some("NaN")), 1.0);
         assert_eq!(parse_rumble_gain(Some("loud")), 1.0);
         assert_eq!(scaled(100, 1.0), 100);
         assert_eq!(scaled(100, 2.0), 200);

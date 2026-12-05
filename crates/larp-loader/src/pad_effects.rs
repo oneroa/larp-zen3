@@ -77,7 +77,6 @@ extern "system" fn hook(pad: usize, list: *const EffectList) {
     // SAFETY: the title passes its effect list; each item is an object whose
     // vtable[1] returns its kind, followed by at least 24 bytes of fields.
     unsafe {
-        crate::vehicle_notch::set_pad(pad);
         if !list.is_null() {
             let list = &*list;
             if !list.items.is_null() && list.count > 0 && list.count < 256 {

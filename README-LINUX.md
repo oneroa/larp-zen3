@@ -9,6 +9,7 @@ This fork integrates the Linux / AMD RADV / PlayStation controller / phone-call 
 5. **`feat/linux-launcher`** — Cross-compilation helper (`build.sh`), hardened Proton launcher (`launch-linux.sh` with `options.ini` support, fresh-prefix `libvkd3d-*` + 64-bit DXVK `dxgi.dll` handling, native `d3dcompiler_47.dll` install for host ray tracing, `SDL_JOYSTICK_DISABLE_UDEV=1` for mid-game controller hotplug inside `unshare -rn`, `LARP_NO_NETNS=1`, and concise failure diagnostics), and AMD RADV `vkd3d-proton` / `dxil-spirv` patches in `patches/`.
 6. **`feat/controller-hotplug`** — Startup diagnostic in `crates/larp-hle/src/modules/gameinput/sdl/hotplug.rs` that detects when Wine is running inside an isolated network namespace without `SDL_JOYSTICK_DISABLE_UDEV` and warns that hotplugged/woken controllers will not be seen.
 7. **`feat/dualsense-speaker`** — DualSense internal-speaker playback in `crates/larp-loader/src/{haptics,pad_audio,sony_pad}.rs`, ported from [VIctory-xmem#589](https://github.com/lobomfz/VIctory-xmem/pull/589). Recreates the PS5 build's mono `Pad` mix group with byte-checked patches to the title's mixer, so the controller-speaker sounds (effect route 6: phone, GPS, cop radio, some mini-game audio) play on channels 1 and 2 of the 4-ch USB endpoint beside the haptics, and unmutes the pad's speaker over HID. USB only. Configurable via `LARP_SPEAKER`, `LARP_SPEAKER_GAIN_DB`, and `LARP_SPEAKER_SCANNER`.
+8. **`feat/dualsense-ps5-parity`** — DualSense parity with the PS5 build, ported from [VIctory-xmem#367](https://github.com/lobomfz/VIctory-xmem/pull/367) and [#284](https://github.com/lobomfz/VIctory-xmem/pull/284). In `crates/larp-loader/src/vehicle_notch.rs`, R2 gets the PS5 notch at 70% of the pull in vehicles. In `crates/larp-loader/src/ps5_rumble.rs`, a single rumble strength is split between the motors with the PS5 curve. Both apply only while a DualSense is the active pad. `LARP_RUMBLE_GAIN` scales the motors (default 1×). `LARP_PAD_EFFECTS_LOG=1` also logs each change of a trigger's effect.
 
 ---
 
@@ -91,6 +92,7 @@ For AMD GPUs on Mesa RADV, apply the two patches in `patches/` to `vkd3d-proton`
 | `STREAM_BUDGET` / `options.ini` | `default` | Streaming budget in MB (`--stream-budget`) |
 | `SONY_PAD` (`LARP_SONY_PAD`) | `1` | Set `0` to disable direct-HID DualSense/DS4 stack |
 | `DUALSENSE_RUMBLE` (`LARP_DUALSENSE_RUMBLE`) | `1` | Set `0` to disable HID motor rumble (pure 4-ch USB haptics) |
+| `RUMBLE_GAIN` (`LARP_RUMBLE_GAIN`) | `1` | Sony pad motor strength multiplier, `0.5` to `8` (VIctory-xmem defaults to `2`) |
 | `HAPTICS_GAIN_DB` (`LARP_HAPTICS_GAIN_DB`) | `8.0` | DualSense 4-ch USB audio haptics gain in dB |
 | `SPEAKER` (`LARP_SPEAKER`) | `1` | Controller-speaker sounds (phone, GPS, cop radio, some mini-games) play on the DualSense speaker over USB instead of the TV; set `0` to keep them on the TV |
 | `SPEAKER_GAIN_DB` (`LARP_SPEAKER_GAIN_DB`) | `settings.ini` (`10`) | DualSense speaker gain in dB on top of the title's mix (also "Controller speaker volume" in the F10 menu, `speaker_gain` in `settings.ini`, changed while the game runs; the variable wins over both) |

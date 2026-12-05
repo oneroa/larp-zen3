@@ -23,7 +23,10 @@ Requirements:
   `./deps/msvc`. If none is found, `build.sh` can download it with
   [`xwin`](https://github.com/Jake-Shadle/xwin) into `./deps/msvc`. That needs you to
   accept the [Microsoft Software License Terms](https://go.microsoft.com/fwlink/?LinkId=2086102),
-  so it only happens when you run `XWIN_ACCEPT_LICENSE=1 ./build.sh`.
+  so it only happens when you run `XWIN_ACCEPT_LICENSE=1 ./build.sh`. To run xwin yourself, use
+  `xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output deps/msvc`:
+  the build passes the sysroot as `/winsysroot`, which needs that layout, and `build.sh` stops
+  on the `crt/` + `sdk/` layout that a plain `xwin splat` makes.
 - `dxc` (DirectX Shader Compiler). If none is found, `build.sh` downloads DXC 1.10.2611
   into `./deps/dxc` on the first build and uses it from then on. Set `DXC=/path/to/dxc`
   to name one, or `DXC_FETCH=0` to download nothing. Precompiled `shader-replace/` assets

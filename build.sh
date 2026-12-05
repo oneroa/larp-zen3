@@ -94,6 +94,18 @@ find_sdk() {
   return 1
 }
 
+# clang-cl and lld-link take the sysroot as /winsysroot, which needs the Visual Studio
+# layout with Microsoft arch names: what xwin splat --use-winsysroot-style
+# --preserve-ms-arch-notation makes. Plain xwin splat makes crt/ + sdk/ instead.
+sdk_layout_ok() {
+  local lib
+  [ -d "$1/Windows Kits/10/Lib" ] || return 1
+  for lib in "$1"/VC/Tools/MSVC/*/lib/x64; do
+    [ -d "$lib" ] && return 0
+  done
+  return 1
+}
+
 # Unfinished downloads and installs, removed however the script ends.
 CLEANUP=()
 cleanup() {
@@ -375,6 +387,16 @@ if [ -z "$SDK" ]; then
 fi
 if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
   echo "error: could not find MSVC/Windows SDK sysroot. Set MSVC_SDK=/path/to/msvc, or XWIN_ACCEPT_LICENSE=1 to download one." >&2
+  exit 1
+fi
+if ! sdk_layout_ok "$SDK"; then
+  cat >&2 <<EOF
+error: $SDK is not laid out for /winsysroot: it needs VC/Tools/MSVC/<version>/lib/x64
+and "Windows Kits/10". Plain "xwin splat" makes a crt/ + sdk/ layout that does not build.
+Recreate it with:
+  xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output "$SDK"
+or delete it (and unset MSVC_SDK) and run XWIN_ACCEPT_LICENSE=1 ./build.sh to download it into deps/msvc.
+EOF
   exit 1
 fi
 

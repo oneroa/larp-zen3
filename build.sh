@@ -23,8 +23,9 @@ Environment variables:
   DXC_FETCH=0                          Disable automatic DXC download (default: 1)
   DXC_DIR=/path/to/dxc                 Directory for downloaded DXC (default: ./deps/dxc)
   D3DCOMPILER_ACCEPT_LICENSE=1         Accept the Windows SDK licence and download a native d3dcompiler_47.dll
-  D3DCOMPILER_FETCH=0                  Never download d3dcompiler_47.dll (default: 1)
+  D3DCOMPILER_FETCH=0                  Build without d3dcompiler_47.dll when none is found, instead of stopping
   D3DCOMPILER_DIR=/path/to/dir         Directory for d3dcompiler_47.dll (default: ./deps)
+  D3DCOMPILER_47=/path/to/dll          Use this native d3dcompiler_47.dll (the launcher's variable)
   D3DCOMPILER_VERSION=10.0.26100.7705  Microsoft.Windows.SDK.CPP NuGet version to extract; a
                                        different one needs its D3DCOMPILER_SHA256 too
   PROFILE=release|diag                 Build profile (default: release)
@@ -331,11 +332,12 @@ fetch_d3dcompiler() {
     D3DCOMPILER_DLL="$dest"
     return 0
   fi
-  cand="$HERE/bin/d3dcompiler_47.dll"
-  if is_pe64 "$cand"; then
-    D3DCOMPILER_DLL="$cand"
-    return 0
-  fi
+  for cand in "$HERE/bin/d3dcompiler_47.dll" ${DEPLOY_DIR:+"$DEPLOY_DIR/d3dcompiler_47.dll"}; do
+    if is_pe64 "$cand"; then
+      D3DCOMPILER_DLL="$cand"
+      return 0
+    fi
+  done
   # From here only a download helps; an older download of ours still serves without one.
   if [ "$ours" = 1 ] && is_pe64 "$dest"; then
     D3DCOMPILER_DLL="$dest"
@@ -374,6 +376,40 @@ fetch_d3dcompiler() {
   mv -f "$tmp" "$dest" || return 1
   D3DCOMPILER_DLL="$dest"
 }
+
+# Settled before the SDK and DXC downloads, so a missing DLL stops the build early. A DLL the
+# launcher is told to use (D3DCOMPILER_47, which `launch-linux.sh --rebuild` passes on) settles
+# it here as it does there. Its path is made absolute: the deploy step runs from $HERE.
+if [ -n "${D3DCOMPILER_47:-}" ]; then
+  if ! is_pe64 "$D3DCOMPILER_47"; then
+    echo "error: D3DCOMPILER_47='$D3DCOMPILER_47' is not a 64-bit Windows PE DLL" >&2
+    exit 1
+  fi
+  D3DCOMPILER_DLL="$(cd "$(dirname "$D3DCOMPILER_47")" && pwd)/$(basename "$D3DCOMPILER_47")"
+else
+  fetch_d3dcompiler || true
+fi
+if [ -n "$D3DCOMPILER_DLL" ]; then
+  echo "Using native d3dcompiler_47: $D3DCOMPILER_DLL" >&2
+elif [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
+  echo "warning: building without a native d3dcompiler_47.dll (D3DCOMPILER_FETCH=0); under Wine, host ray tracing will be off. See README-LINUX.md" >&2
+elif [ "${D3DCOMPILER_ACCEPT_LICENSE:-}" = "1" ]; then
+  echo "error: could not fetch a native d3dcompiler_47.dll (see README-LINUX.md). Run again with D3DCOMPILER_FETCH=0 to build without it." >&2
+  exit 1
+else
+  cat >&2 <<EOF
+error: no native 64-bit d3dcompiler_47.dll in $D3DCOMPILER_DIR, $HERE/bin${DEPLOY_DIR:+, or $DEPLOY_DIR}.
+Under Wine, larp.exe needs one for host ray tracing; without it, lighting is degraded.
+build.sh can download it from Microsoft's Microsoft.Windows.SDK.CPP package. That requires
+accepting the Windows SDK License Terms:
+  https://aka.ms/WinSDKLicenseURL
+To accept them and download, run again with D3DCOMPILER_ACCEPT_LICENSE=1.
+To build without it, run again with D3DCOMPILER_FETCH=0.
+Or copy your own 64-bit d3dcompiler_47.dll into $HERE/bin, or name it with
+D3DCOMPILER_47=/path/to/d3dcompiler_47.dll (see README-LINUX.md).
+EOF
+  exit 1
+fi
 
 if [ -n "${MSVC_SDK:-}" ] && [ ! -d "$MSVC_SDK" ]; then
   echo "error: MSVC_SDK='$MSVC_SDK' is not a directory" >&2
@@ -482,15 +518,6 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   else
     echo "warning: no working dxc (DXC_FETCH=0, the download failed, or $DXC_DIR/bin/dxc does not run here): building without HDR output. Set DXC=/path/to/dxc to build it." >&2
   fi
-fi
-
-fetch_d3dcompiler || true
-if [ -n "$D3DCOMPILER_DLL" ]; then
-  echo "Using native d3dcompiler_47: $D3DCOMPILER_DLL" >&2
-elif [ "${D3DCOMPILER_FETCH:-1}" != "0" ] && [ "${D3DCOMPILER_ACCEPT_LICENSE:-}" = "1" ]; then
-  echo "warning: could not fetch a native d3dcompiler_47.dll (see README-LINUX.md)" >&2
-else
-  echo "note: no native d3dcompiler_47.dll in deps/ or bin/ to deploy. Wine needs one for host ray tracing; see README-LINUX.md (D3DCOMPILER_ACCEPT_LICENSE=1 downloads it)" >&2
 fi
 
 unset RUSTFLAGS

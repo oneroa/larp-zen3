@@ -79,7 +79,7 @@ Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `
 
 ### Started from Steam (non-Steam shortcut, Game Mode)
 
-Steam exports its own `WINEDLLOVERRIDES` (for example `dxgi=n`) into a non-Steam shortcut's environment. An inherited `d3d12=b` or `dxgi=b` would put Wine's builtin D3D12 back in charge: no host device (`0x80004002`) and a nearly black picture. `launch-linux.sh` therefore drops inherited entries for `d3d12`, `d3d12core`, `dxgi`, `d3d11`, `d3dcompiler_47`, `mmdevapi` and `winemenubuilder.exe`, and keeps the rest.
+Steam exports its own `WINEDLLOVERRIDES` (for example `dxgi=n`) into a non-Steam shortcut's environment. An inherited `d3d12=b` or `dxgi=b` would put Wine's builtin D3D12 back in charge: no host device (`0x80004002`) and a nearly black picture. `launch-linux.sh` therefore drops inherited entries for `d3d12`, `d3d12core`, `dxgi`, `d3d11`, `d3dcompiler_47`, `mmdevapi` and `winemenubuilder.exe`, and keeps the rest. With NVIDIA setup on and dxvk-nvapi in the prefix, inherited `nvapi64` and `nvofapi64` entries are dropped too.
 
 Steam also turns on its Fossilize capture layer and points `MESA_SHADER_CACHE_DIR` and `MESA_SHADER_CACHE_MAX_SIZE` at its own shader cache. The launcher always turns the layer off (`DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`). When Steam started it, it also drops those two variables, so the Mesa cache is `cache/mesa` at `32G` as elsewhere; `LARP_KEEP_STEAM_MESA_CACHE=1` keeps Steam's. Started from a terminal, a `MESA_SHADER_CACHE_DIR` or `MESA_SHADER_CACHE_MAX_SIZE` you set is used as it is.
 
@@ -120,6 +120,19 @@ cp inst/x64/d3d12.dll inst/x64/d3d12core.dll /path/to/larp-linux/vkd3d-proton/
 
 The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched` (from `vkd3d-proton/`), `stock` (Proton's own) or `none`. Without the patched build `VKD3D_FORCE_WAVE32` does nothing, the `Launching` line says so, and on a machine with an AMD GPU the launcher warns.
 
+### NVIDIA (DLSS, Reflex)
+
+`launch-linux.sh` starts Proton's `wine` directly, so it does for an NVIDIA card what Proton's own `proton` script would. When NVIDIA's kernel driver is loaded (`/proc/driver/nvidia/version` exists) it:
+
+- copies the driver's NGX core (`_nvngx.dll`, `nvngx.dll`) into the prefix's `system32`, from `nvidia/wine` beside the driver's `libGLX_nvidia.so.0` (or `NVIDIA_WINE_DLL_DIR=...`), and exports `NVIDIA_WINE_DLL_DIR`;
+- copies Proton's dxvk-nvapi (`nvapi64.dll`, `nvofapi64.dll`) there and sets `DXVK_ENABLE_NVAPI=1` unless you set it yourself, so DXVK reports the card as NVIDIA's instead of an AMD one.
+
+That is what `larp.exe` needs to find DLSS, DLSS frame generation and Reflex; whether the F10 menu offers each still depends on the card, the driver and the models in `bin/dlss/`, and the log's `dlss` and `Reflex:` lines say why one is not there.
+
+The launcher keeps track of its own copies: they follow the driver and Proton, and leave the prefix when NVIDIA setup is off. A different DLL already in their place is set aside as `<name>.larp-saved` and comes back then; one you put over the launcher's copy later is left alone.
+
+Without NVIDIA's kernel driver none of this runs. On a machine that has the driver but plays on another card, set `NVIDIA=0` (a `MESA_VK_DEVICE_SELECT` that names another vendor's card does the same); `NVIDIA=1` forces it on. The log's `[launcher] nvidia=` line says what was decided and which folders were used.
+
 ---
 
 ## Runtime Switches
@@ -146,6 +159,8 @@ The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched`
 | `HDR_PAPER_WHITE` (`LARP_HDR_PAPER_WHITE`) | `203` | Game brightness: nits of SDR white / BT.2408 reference white |
 | `HDR_UI_WHITE` (`LARP_HDR_UI_WHITE`) | paper white | Brightness of SDR interface planes and the layer's own panels |
 | `HDR_TONEMAP` (`LARP_HDR_TONEMAP`) | `title` | `title`: the title tonemaps for the peak; `psychov`: the title is told the peak too and RenoDX's PsychoV (test 17) maps its picture to it (experimental, see below) |
+| `NVIDIA` | `1` with NVIDIA's kernel driver loaded, else `0` | NVIDIA setup for DLSS and Reflex (NGX core and dxvk-nvapi in the prefix, `DXVK_ENABLE_NVAPI=1`) |
+| `NVIDIA_WINE_DLL_DIR` | `nvidia/wine` beside `libGLX_nvidia.so.0` | Folder of the NVIDIA driver's `nvngx.dll` |
 | `LARP_NO_NETNS` | `0` | Set `1` to disable `unshare -rn` network isolation |
 | `SDL_JOYSTICK_DISABLE_UDEV` | `1` (in netns) | Watch `/dev/input` so hotplugged/woken pads reach Wine inside `unshare -rn` |
 

@@ -33,6 +33,7 @@ Optional environment variables:
   HDR_TONEMAP=title|psychov            Tonemapper: the title's own (told the peak), or RenoDX PsychoV (experimental)
   SDL_JOYSTICK_DISABLE_UDEV=1|0        Watch /dev/input so hotplugged pads work inside unshare -rn (default: 1)
   WINEDEBUG=...                        Wine debug channels (default: fixme-all)
+  LARP_KEEP_STEAM_MESA_CACHE=1         Started from Steam: keep Steam's Mesa shader cache directory and size
   SONY_PAD=0                           Disable native DualSense/DS4 direct HID (use SDL/XInput)
   DUALSENSE_RUMBLE=0                   Disable motor rumble (pure 4-ch USB audio haptics)
   RUMBLE_GAIN=1                        Sony pad motor strength multiplier, 0.5-8 (default: 1)
@@ -505,8 +506,11 @@ export GLIBC_TUNABLES="glibc.pthread.rseq=0"
 # Inherited entries for the DLLs we own are dropped; the rest are kept.
 larp_dll_overrides() {
   local own='d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3d11=n,b;d3dcompiler_47=n,b;mmdevapi=b;winemenubuilder.exe=d'
-  local kept="" entry name IFS=';'
-  for entry in ${1:-}; do
+  local kept="" entry name entries=()
+  # Split into an array, not by an unquoted expansion: Wine takes entries such as
+  # '*dxgi=n', which the shell would otherwise match against the files in this directory.
+  IFS=';' read -r -a entries <<< "${1:-}"
+  for entry in "${entries[@]}"; do
     name=${entry%%=*}
     case "$name" in
       d3d12|d3d12core|dxgi|d3d11|d3dcompiler_47|mmdevapi|winemenubuilder.exe|'') ;;
@@ -746,10 +750,17 @@ fi
 # no benefit; Steam's cache override starves larp's own Mesa shader cache of its
 # directory and size. Both are undone unless LARP_KEEP_STEAM_MESA_CACHE=1 asks to
 # keep Steam's cache (the Fossilize layer is always disabled; it is never useful
-# to this launcher).
+# to this launcher). The cache variables are only Steam's when Steam started the
+# launcher, which its own variables show: set by hand for a start from a terminal,
+# they are the user's and are kept.
+FROM_STEAM=0
+if [ -n "${SteamGameId:-}${SteamAppId:-}${SteamEnv:-}${ENABLE_VK_LAYER_VALVE_steam_fossilize_1:-}" ] \
+  || compgen -v STEAM_FOSSILIZE_ >/dev/null; then
+  FROM_STEAM=1
+fi
 export DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1
 for k in $(env | grep -o '^STEAM_FOSSILIZE_[A-Z0-9_]*' || true); do unset "$k"; done
-if [ "${LARP_KEEP_STEAM_MESA_CACHE:-0}" != "1" ]; then
+if [ "$FROM_STEAM" -eq 1 ] && [ "${LARP_KEEP_STEAM_MESA_CACHE:-0}" != "1" ]; then
   unset MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE
 fi
 

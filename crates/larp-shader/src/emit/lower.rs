@@ -3398,9 +3398,12 @@ impl<'a> Lower<'a> {
     /// [`Self::half_sum`] where not every lane reaches the section, on one host wave of 64
     /// lanes: the lanes that reach it are the ones the console has in EXEC (the section sets
     /// EXEC to every lane before its tree), and a lane that is not there contributes its
-    /// identity, +0. The tree is the same, over the same lane numbers; a partner outside the
-    /// lanes that run is taken as +0 instead of read, so the result is the console's sum over
-    /// the lanes that run without needing the others to be there.
+    /// identity, +0. The tree is the same, over the same lane numbers. On the console every
+    /// lane adds at every step, so after step k each lane holds the sum of its aligned block
+    /// of 2^(k+1) lanes, also a lane that was not in EXEC; such a lane does not run here. So
+    /// at step k the partner block's sum is read from any lane of that block that runs (all
+    /// of them hold it), and is +0 when none runs (a sum of identities), never from the one
+    /// partner lane alone: that lane may be out while others of its block are in.
     fn half_sum_active(&mut self, x: V) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3414,25 +3417,41 @@ impl<'a> Lower<'a> {
         let mut sum = x;
         for step in 0..6 {
             let c = self.cur;
-            let bit = self.s.m.i32(1 << step);
+            let size = 1u32 << step;
+            // the partner block: lanes base..base+size, all in one dword of the ballot
+            let bit = self.s.m.i32(size);
+            let align = self.s.m.i32(!(size - 1));
             let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
-            let upper = self.s.m.cmp(c, pred::IUGE, partner, k32);
+            let base = self.s.m.bin(c, Bin::And, partner, align);
+            let upper = self.s.m.cmp(c, pred::IUGE, base, k32);
             let word = self.s.m.select(c, upper, hi, lo);
-            let place = self.s.m.bin(c, Bin::And, partner, k31);
-            let bit_of = self.s.m.bin(c, Bin::Shl, one, place);
-            let there = self.s.m.bin(c, Bin::And, word, bit_of);
-            let there = self.s.m.cmp(c, pred::NE, there, z);
-            let theirs = self.read_lane(sum, partner);
+            let place = self.s.m.bin(c, Bin::And, base, k31);
+            let block = self.s.m.bin(c, Bin::LShr, word, place);
+            let block = if size == 32 {
+                block
+            } else {
+                let width = self.s.m.i32((1 << size) - 1);
+                self.s.m.bin(c, Bin::And, block, width)
+            };
+            let there = self.s.m.cmp(c, pred::NE, block, z);
+            // FirstbitLo (dx.op 32): the block's first lane that runs; none: read this lane
+            // (one that is here), the read is not used
+            let first = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[block]);
+            let at = self.s.m.bin(c, Bin::Add, base, first);
+            let at = self.s.m.select(c, there, at, lane);
+            let theirs = self.read_lane(sum, at);
             let theirs = self.s.m.select(c, there, theirs, z);
             sum = self.add_halves(sum, theirs);
         }
         let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
         let c = self.cur;
-        let first = self.read_lane(x, z);
-        // Lane 0 gives the result's high half; a lane 0 that does not run has the identity
-        // there, not whatever its register holds.
+        // (lane 0 out: read this lane, the read is not used)
         let lane0 = self.s.m.bin(c, Bin::And, lo, one);
         let lane0 = self.s.m.cmp(c, pred::NE, lane0, z);
+        let at = self.s.m.select(c, lane0, z, lane);
+        let first = self.read_lane(x, at);
+        // Lane 0 gives the result's high half; a lane 0 that does not run has the identity
+        // there, not whatever its register holds.
         let first = self.s.m.select(c, lane0, first, z);
         let first = self.s.m.bin(c, Bin::And, first, high);
         let sum = self.s.m.bin(c, Bin::And, sum, low);

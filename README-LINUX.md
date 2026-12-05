@@ -33,10 +33,12 @@ Requirements:
   (`SHADER_REPLACE_DIR=/path/to/shader-replace`) stand in for the replacement shaders
   only: the HDR present pass has no precompiled form, so a build without `dxc` has no
   HDR output (it says so, at build time and in the F10 menu).
-- Optional: a native x64 `d3dcompiler_47.dll` for host ray tracing under Wine, in `bin/`
-  or `./deps/`. `D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh` extracts it from the official
+- A native x64 `d3dcompiler_47.dll` for host ray tracing under Wine, in `bin/`, `./deps/`,
+  or the `--deploy` directory. If none is found, `build.sh` stops and asks you to choose:
+  `D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh` extracts it from the official
   `Microsoft.Windows.SDK.CPP` NuGet package into `./deps/d3dcompiler_47.dll`
-  (`D3DCOMPILER_DIR=/path/to/dir` changes the destination); see below for the licence.
+  (`D3DCOMPILER_DIR=/path/to/dir` changes the destination), and `D3DCOMPILER_FETCH=0 ./build.sh`
+  builds without it. See below for the licence.
 
 Build release binary:
 
@@ -89,7 +91,7 @@ cp "/mnt/windows/Program Files (x86)/Windows Kits/10/bin/<version>/x64/d3dcompil
 cp /mnt/windows/Windows/System32/D3DCompiler_47.dll bin/d3dcompiler_47.dll
 ```
 
-The package is under the [Windows SDK licence](https://aka.ms/WinSDKLicenseURL), which `build.sh` does not accept for you: nothing is downloaded without `D3DCOMPILER_ACCEPT_LICENSE=1`. Read it first; its grant is worded for programs that run on a Microsoft operating system, so whether it covers use under Wine, or passing the DLL on with a deployed build, is for you to judge.
+The package is under the [Windows SDK licence](https://aka.ms/WinSDKLicenseURL), which `build.sh` does not accept for you: nothing is downloaded without `D3DCOMPILER_ACCEPT_LICENSE=1`, and if no DLL is found, the build stops until you either accept it or set `D3DCOMPILER_FETCH=0`. Read it first; its grant is worded for programs that run on a Microsoft operating system, so whether it covers use under Wine, or passing the DLL on with a deployed build, is for you to judge.
 
 `build.sh --deploy /path/to/larp/bin` also copies the DLL next to the deployed `larp.exe`. At launch, `launch-linux.sh` uses the path in `D3DCOMPILER_47=...` if set (and stops if that is not a 64-bit DLL), else the first 64-bit copy in `bin/`, the directory containing `larp.exe`, or `deps/`, and installs it into the prefix's `system32`, where the existing `d3dcompiler_47=n,b` override loads it ahead of Wine's builtin. What the prefix had before (a native copy of your own, or Wine's builtin) is set aside and comes back when the launcher no longer finds one to install. If the prefix ends up with only Wine's builtin, the launcher warns that host ray tracing may be disabled.
 

@@ -15,13 +15,14 @@
 //!   0.5 the large motor also runs, at `0.8 v + 0.2`.
 //!
 //! This replaces the Xbox emitter's table entry. While a DualSense is the
-//! active pad it splits the strength as the PS5 does and hands the result to
-//! the title's two-motor emitter (`0x140c16170`), as the Xbox emitter does
-//! with its own split; with any other pad it calls the Xbox emitter.
+//! pad slot 0 is read from ([`sony_pad::live_dualsense`]) it splits the
+//! strength as the PS5 does and hands the result to the title's two-motor
+//! emitter (`0x140c16170`), as the Xbox emitter does with its own split; with
+//! any other pad it calls the Xbox emitter.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::sony_pad::{self, PadKind};
+use crate::sony_pad;
 
 /// The single-strength emitter's table entry and the emitter in it.
 const SLOT: usize = 0x619_4e18;
@@ -31,6 +32,19 @@ const DUAL: usize = 0xc1_6170;
 const DUAL_TABLE: usize = 0x65b_4c68;
 
 type Emit = extern "system" fn(*const u8, usize, usize);
+
+/// The object the two-motor emitter takes, as the Xbox emitter builds it on
+/// its stack: the emitter reads the two levels and nothing else.
+#[repr(C)]
+struct Dual {
+    table: usize,
+    id: u32,
+    unused: u32,
+    small: f32,
+    large: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<Dual>() == 0x18);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -51,7 +65,7 @@ pub(crate) fn split(x: f32) -> (f32, f32) {
 
 extern "system" fn single(this: *const u8, arg: usize, sink: usize) {
     let base = BASE.load(Ordering::Relaxed);
-    if sony_pad::active_kind() != Some(PadKind::DualSense) {
+    if sony_pad::live_dualsense().is_none() {
         // SAFETY: the title's own emitter, with the arguments it was given.
         let xbox: Emit = unsafe { std::mem::transmute(base + SINGLE) };
         return xbox(this, arg, sink);
@@ -65,13 +79,15 @@ extern "system" fn single(this: *const u8, arg: usize, sink: usize) {
     unsafe {
         let strength = std::ptr::read_unaligned(this.add(0x10) as *const f32);
         let (large, small) = split(strength);
-        let mut dual = [0u8; 0x18];
-        dual[..8].copy_from_slice(&(base + DUAL_TABLE).to_le_bytes());
-        dual[8..12].copy_from_slice(&std::ptr::read_unaligned(this.add(8) as *const [u8; 4]));
-        dual[0x10..0x14].copy_from_slice(&small.to_le_bytes());
-        dual[0x14..0x18].copy_from_slice(&large.to_le_bytes());
+        let dual = Dual {
+            table: base + DUAL_TABLE,
+            id: std::ptr::read_unaligned(this.add(8) as *const u32),
+            unused: 0,
+            small,
+            large,
+        };
         let emit: Emit = std::mem::transmute(base + DUAL);
-        emit(dual.as_ptr(), arg, sink);
+        emit((&raw const dual).cast(), arg, sink);
     }
 }
 

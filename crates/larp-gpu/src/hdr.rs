@@ -12,8 +12,9 @@
 //! plane decoded by its colour space, the picture scaled to paper white (and,
 //! with PsychoV, tonemapped to the peak), the planes over it blended in SDR
 //! gamma relative to the interface's white, and the result written as PQ.
-//! The same pass writes SDR where the swap chain refuses HDR10, so a title
-//! told HDR is never shown with the wrong encoding.
+//! The same pass writes SDR where the swap chain refuses HDR10, the
+//! picture's highlights rolled off into SDR's range, so a title told HDR is
+//! never shown with the wrong encoding.
 //!
 //! Settings (the layer's settings file and menu, `larp-hle` `settings`;
 //! the `LARP_*` variable of each wins over both):
@@ -22,8 +23,9 @@
 //!   reports the HDR10 colour space: on Wine, its Wayland driver with the
 //!   compositor's HDR on), `on`, `off`. Taken at the title's asking, once.
 //! - `hdr_tonemapper` (`LARP_HDR_TONEMAP`): `title` (default; the title
-//!   tonemaps for the peak) or `psychov` (experimental: RenoDX's PsychoV
-//!   maps to the peak a picture the title already tonemapped for it; not
+//!   tonemaps for the peak) or `psychov` (experimental and unfinished:
+//!   RenoDX's PsychoV maps to the peak a picture the title already
+//!   tonemapped for it, which leaves highlights at about half the peak; not
 //!   RenoDX's full retrofit, which takes the title's picture before its own
 //!   tonemapper).
 //! - `hdr_peak` (`LARP_HDR_PEAK`): the display's peak in nits, 1000.
@@ -124,6 +126,19 @@ fn changed() {
             title_peak = title_peak(),
             "HDR: the look changed"
         );
+        psychov_said();
+    }
+}
+
+/// Says once, where PsychoV is in use, that it is unfinished: it runs over
+/// the title's own tonemapping, which with the default peak and paper white
+/// leaves a 1000-nit highlight at about 540 nits.
+fn psychov_said() {
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if look().tonemapper == Tonemapper::PsychoV && !ONCE.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "HDR: the PsychoV tonemapper is experimental and unfinished: it runs over the title's own tonemapping, so highlights reach about half the peak and colours shift; hdr_tonemapper=title is the finished path (said once)"
+        );
     }
 }
 
@@ -211,6 +226,7 @@ pub fn enable() -> bool {
                 title_peak = title_peak(),
                 "HDR: on; the title renders HDR and the layer presents HDR10"
             );
+            psychov_said();
         }
         on
     })
@@ -226,20 +242,15 @@ pub fn status() -> String {
     match ENABLED.get() {
         None => "decided when the title starts its device".to_owned(),
         Some(false) => format!("off: {}", OFF_BECAUSE.get().copied().unwrap_or("off")),
+        // One line of the menu: 74 characters at most.
         Some(true) => {
             let l = look();
-            let shown = if HDR10.load(Ordering::Relaxed) { "HDR10" } else { "SDR (the swap chain refused HDR10)" };
+            let shown = if HDR10.load(Ordering::Relaxed) { "HDR10" } else { "SDR (no HDR10 here)" };
             match l.tonemapper {
-                Tonemapper::Title => format!(
-                    "{shown}; the title tonemaps for {:.0} nits, shown at a peak of {:.0}, paper white {:.0}",
-                    title_peak(),
-                    l.peak,
-                    l.paper_white
-                ),
-                Tonemapper::PsychoV => format!(
-                    "{shown}; PsychoV (experimental) over the title's tonemapping, to a peak of {:.0} nits, paper white {:.0}",
-                    l.peak, l.paper_white
-                ),
+                Tonemapper::Title => format!("{shown}; peak {:.0}, paper white {:.0} nits", l.peak, l.paper_white),
+                Tonemapper::PsychoV => {
+                    format!("{shown}; PsychoV (EXPERIMENTAL); peak {:.0}, paper white {:.0}", l.peak, l.paper_white)
+                }
             }
         }
     }
@@ -299,20 +310,31 @@ static HDR10: AtomicBool = AtomicBool::new(false);
 /// The changes of the look the swap chain's metadata was set for.
 static METADATA_FOR: AtomicU64 = AtomicU64::new(0);
 
-/// Sets the swap chain up again where the look changed since it was
-/// ([`prepare`]): at each present under HDR output.
+/// Sets the swap chain's HDR10 metadata again where the look changed since
+/// it was set: at each present under HDR output. The colour space is not
+/// asked for again here ([`prepare`]: at the swap chain's making and after
+/// each resize). The caller keeps the swap chain's other presents away
+/// (`crate::dlssfg::held_still`).
 pub(crate) fn refresh(swap_chain: &IDXGISwapChain3) {
-    if METADATA_FOR.load(Ordering::Relaxed) != CHANGES.load(Ordering::Relaxed) {
-        prepare(swap_chain);
+    if look_changed() {
+        if HDR10.load(Ordering::Relaxed) {
+            metadata(swap_chain);
+        } else {
+            METADATA_FOR.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 }
 
+/// Whether the look changed since the swap chain's metadata was set.
+pub(crate) fn look_changed() -> bool {
+    METADATA_FOR.load(Ordering::Relaxed) != CHANGES.load(Ordering::Relaxed)
+}
+
 /// Sets the swap chain's colour space and metadata for HDR10, at its making
-/// and after each resize. False if it cannot present HDR10: then the pass
-/// writes SDR (said once).
+/// and after each resize. False if it cannot present HDR10: then it is set
+/// to SDR's colour space, whatever it had before, and the pass writes SDR
+/// (said once).
 pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
-    METADATA_FOR.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
-    let c = look();
     let space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     // SAFETY: our swap chain.
     let set = unsafe {
@@ -325,16 +347,49 @@ pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
     };
     let was = HDR10.swap(set, Ordering::Relaxed);
     if !set {
+        // What the pass writes from here on is SDR: a swap chain that
+        // presented HDR10 until now must not take it for PQ.
+        // SAFETY: our swap chain.
+        let sdr = unsafe { swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) };
+        if was && sdr.is_err() {
+            // It takes neither: it keeps the colour space it had, and the
+            // pass goes on writing PQ for it.
+            HDR10.store(true, Ordering::Relaxed);
+            tracing::warn!("HDR: the swap chain takes neither HDR10 nor SDR's colour space again; HDR10 is still written");
+            metadata(swap_chain);
+            return true;
+        }
+        if was {
+            // SAFETY: our swap chain.
+            let _ = swap_chain
+                .cast::<IDXGISwapChain4>()
+                .and_then(|s| unsafe { s.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, None) });
+        }
+        METADATA_FOR.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
         static ONCE: AtomicBool = AtomicBool::new(false);
-        if !ONCE.swap(true, Ordering::Relaxed) {
+        if was || !ONCE.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                "HDR: the swap chain cannot present HDR10 (is the compositor's HDR on, and Wine's Wayland driver in use?); the title's HDR picture is tonemapped to SDR"
+                sdr_colour_space = sdr.is_ok(),
+                "HDR: the swap chain cannot present HDR10 (is the compositor's HDR on, and Wine's Wayland driver in use?); the title's HDR picture is rolled off to SDR"
             );
         }
         return false;
     }
+    let meta = metadata(swap_chain);
+    if !was {
+        tracing::info!(metadata = meta, peak = look().peak, "HDR: the swap chain presents HDR10 (ST 2084, BT.2020)");
+    }
+    true
+}
+
+/// Sets the swap chain's HDR10 metadata for the look as it is now; whether
+/// it took it.
+fn metadata(swap_chain: &IDXGISwapChain3) -> bool {
+    METADATA_FOR.store(CHANGES.load(Ordering::Relaxed), Ordering::Relaxed);
+    let c = look();
     // BT.2020 primaries and D65 in 0.00002 units; luminances in nits, the
-    // least in 0.0001 nits.
+    // least in 0.0001 nits. The brightest the pass writes is the peak, or
+    // the interface's white where that is set above it.
     let metadata = DXGI_HDR_METADATA_HDR10 {
         RedPrimary: [35400, 14600],
         GreenPrimary: [8500, 39850],
@@ -342,7 +397,7 @@ pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
         WhitePoint: [15635, 16450],
         MaxMasteringLuminance: c.peak as u32,
         MinMasteringLuminance: 0,
-        MaxContentLightLevel: c.peak as u16,
+        MaxContentLightLevel: c.peak.max(c.ui_white) as u16,
         MaxFrameAverageLightLevel: c.paper_white.min(c.peak) as u16,
     };
     // SAFETY: plain bytes of a plain structure for the call.
@@ -356,45 +411,83 @@ pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
     let meta = swap_chain
         .cast::<IDXGISwapChain4>()
         .and_then(|s| unsafe { s.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) });
-    if !was {
-        tracing::info!(metadata = meta.is_ok(), peak = c.peak, "HDR: the swap chain presents HDR10 (ST 2084, BT.2020)");
-    } else {
-        tracing::debug!(metadata = meta.is_ok(), peak = c.peak, "HDR: the swap chain's metadata set again");
-    }
-    true
+    tracing::debug!(metadata = meta.is_ok(), peak = c.peak, "HDR: the swap chain's metadata set");
+    meta.is_ok()
 }
 
-/// The colour spaces of the planes of the last present, in the order the
-/// pass lays them (`crate::queue`): what the frames generated after it are
-/// shown with too.
-static SPACES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// A plane the pass draws: a texture readable by pixel shaders, the format
+/// it is viewed in, and the colour space (`DXGI_COLOR_SPACE_TYPE`) the title
+/// presents it in.
+pub(crate) type Plane<'a> = (&'a ID3D12Resource, DXGI_FORMAT, u32);
 
-/// Notes the colour spaces of a present's planes, the picture's first.
-pub(crate) fn presented(spaces: &[u32]) {
-    for (i, at) in SPACES.iter().enumerate() {
-        at.store(spaces.get(i).copied().unwrap_or(0), Ordering::Relaxed);
+/// `DXGI_COLOR_SPACE_TYPE`'s RGB values, as the title gives them.
+const SPACE_G22_P709: u32 = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709.0 as u32;
+const SPACE_G10_P709: u32 = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709.0 as u32;
+const SPACE_STUDIO_G22_P709: u32 = DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709.0 as u32;
+const SPACE_STUDIO_G22_P2020: u32 = DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020.0 as u32;
+const SPACE_G2084_P2020: u32 = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0 as u32;
+const SPACE_STUDIO_G2084_P2020: u32 = DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020.0 as u32;
+const SPACE_G22_P2020: u32 = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020.0 as u32;
+
+/// The shader's `DECODE_*`.
+const DECODE_G22_P709: u32 = 0;
+const DECODE_G10_P709: u32 = 1;
+const DECODE_G2084_P2020: u32 = 2;
+const DECODE_G22_P2020: u32 = 3;
+/// Studio range, of 10-bit codes (64 to 940) and of 8-bit ones (16 to 235).
+const DECODE_STUDIO: u32 = 0x100;
+const DECODE_STUDIO8: u32 = 0x200;
+
+/// Whether a plane presented in `space` holds an HDR picture (ST 2084 or
+/// linear): the one the pass lays first (`crate::queue`).
+pub(crate) fn space_is_hdr(space: u32) -> bool {
+    matches!(space, SPACE_G10_P709 | SPACE_G2084_P2020 | SPACE_STUDIO_G2084_P2020)
+}
+
+/// Whether a plane presented in `space` is encoded in ST 2084 (PQ), full
+/// range.
+pub(crate) fn space_is_full_pq(space: u32) -> bool {
+    space == SPACE_G2084_P2020
+}
+
+/// How the pass decodes a plane (`DECODE_*` in the shader). A colour space
+/// that is not one of the RGB ones here (the YCbCr ones, HLG) is decoded by
+/// the plane's format, and said once.
+fn decode(space: u32, format: DXGI_FORMAT) -> u32 {
+    let studio = if format == DXGI_FORMAT_R10G10B10A2_UNORM { DECODE_STUDIO } else { DECODE_STUDIO8 };
+    match space {
+        SPACE_G2084_P2020 => DECODE_G2084_P2020,
+        SPACE_STUDIO_G2084_P2020 => DECODE_G2084_P2020 | studio,
+        SPACE_G10_P709 => DECODE_G10_P709,
+        SPACE_G22_P2020 => DECODE_G22_P2020,
+        SPACE_STUDIO_G22_P2020 => DECODE_G22_P2020 | studio,
+        SPACE_STUDIO_G22_P709 if format != DXGI_FORMAT_R16G16B16A16_FLOAT => DECODE_G22_P709 | studio,
+        other => {
+            if other != SPACE_G22_P709 && other != SPACE_STUDIO_G22_P709 {
+                static ONCE: AtomicBool = AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        colour_space = other,
+                        format = format.0,
+                        "HDR: a plane in a colour space the pass does not decode; it is decoded by its format (said once)"
+                    );
+                }
+            }
+            // A half-float plane said to be in gamma: taken as linear, as
+            // half floats are on PC.
+            if format == DXGI_FORMAT_R16G16B16A16_FLOAT { DECODE_G10_P709 } else { DECODE_G22_P709 }
+        }
     }
+}
+
+/// Logs the colour spaces of a present's planes where they are not the
+/// last ones logged.
+fn spaces_said(planes: &[Plane]) {
     static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != spaces {
-        tracing::info!(?spaces, "HDR: the planes' colour spaces (DXGI_COLOR_SPACE_TYPE), the picture's first");
-        *last = spaces.to_vec();
-    }
-}
-
-/// How the pass decodes a plane (`DECODE_*` in the shader).
-fn decode(space: u32, format: DXGI_FORMAT) -> u32 {
-    match space {
-        // RGB_FULL_G2084_NONE_P2020, RGB_STUDIO_G2084_NONE_P2020.
-        12 | 13 => 2,
-        // RGB_FULL_G10_NONE_P709 (scRGB).
-        1 => 1,
-        // RGB_FULL_G22_NONE_P2020, RGB_STUDIO_G22_NONE_P2020.
-        17 | 14 => 3,
-        // A half-float plane said to be in gamma: taken as linear, as half
-        // floats are on PC.
-        _ if format == DXGI_FORMAT_R16G16B16A16_FLOAT => 1,
-        _ => 0,
+    if !last.iter().copied().eq(planes.iter().map(|p| p.2)) {
+        *last = planes.iter().map(|p| p.2).collect();
+        tracing::info!(spaces = ?*last, "HDR: the planes' colour spaces (DXGI_COLOR_SPACE_TYPE), the picture's first");
     }
 }
 
@@ -443,7 +536,10 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     PASS.get_or_init(|| match Pass::new(device) {
         Ok(pass) => Some(pass),
         Err(e) => {
-            tracing::warn!(error = %e, "HDR: no pass to present with; nothing is shown");
+            tracing::error!(
+                error = %e,
+                "HDR: no pass to present with; the title's planes are shown as they are, undecoded (the picture's brightness and the interface's colours are wrong)"
+            );
             None
         }
     })
@@ -531,7 +627,11 @@ impl Pass {
         let pipeline = match self.make(device, format) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, "HDR: no pipeline for the pass; nothing is shown");
+                tracing::error!(
+                    error = %e,
+                    format = format.0,
+                    "HDR: no pipeline for the pass; the title's planes are shown as they are, undecoded (the picture's brightness and the interface's colours are wrong)"
+                );
                 None
             }
         };
@@ -571,18 +671,20 @@ impl Pass {
 }
 
 /// Records into `list`, a list of the layer's own, the draw of `planes`
-/// (each a texture readable by pixel shaders and the format it is viewed
-/// in; the picture first, the others over it in order, two at most) over
-/// all of `back`, a render target of `size` and `format`. Sets the list's
+/// (the picture first, the others over it in order, two at most) over all
+/// of `back`, a render target of `size` and `format`. Sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor and
-/// topology and puts none of them back. False if nothing was drawn.
+/// topology and puts none of them back. False if nothing was drawn (the
+/// pass or its pipeline could not be made, which is said): the caller then
+/// draws the planes as it does without HDR output, undecoded, so that a
+/// picture is shown at all.
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    planes: &[(&ID3D12Resource, DXGI_FORMAT)],
+    planes: &[Plane],
 ) -> bool {
     let Some((base, overs)) = planes.split_first() else { return false };
     let Some(pass) = pass(&host.device) else { return false };
@@ -593,20 +695,30 @@ pub(crate) fn record(
             tracing::warn!(planes = planes.len(), "HDR: more than three planes; the later ones are not shown (said once)");
         }
     }
+    spaces_said(planes);
     let c = look();
-    let space = |i: usize| SPACES[i].load(Ordering::Relaxed);
+    let hdr10 = HDR10.load(Ordering::Relaxed);
+    if overs.iter().take(2).any(|o| decode(o.2, o.1) & (DECODE_STUDIO | DECODE_STUDIO8) != 0) {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "HDR: a plane over the picture is in a studio range colour space; it is taken as full range, its colours being weighted by its alpha (said once)"
+            );
+        }
+    }
     let constants = Constants {
-        base_decode: decode(space(0), base.1),
+        base_decode: decode(base.2, base.1),
         over_count: overs.len().min(2) as u32,
         over_decode: [
-            overs.first().map_or(0, |o| decode(space(1), o.1)),
-            overs.get(1).map_or(0, |o| decode(space(2), o.1)),
+            overs.first().map_or(0, |o| decode(o.2, o.1)),
+            overs.get(1).map_or(0, |o| decode(o.2, o.1)),
         ],
         paper_white: c.paper_white,
-        ui_white: c.ui_white,
+        // In SDR the interface's white is the picture's: SDR has one white.
+        ui_white: if hdr10 { c.ui_white } else { c.paper_white },
         peak: c.peak,
         tonemap: u32::from(c.tonemapper == Tonemapper::PsychoV),
-        output: u32::from(!HDR10.load(Ordering::Relaxed)),
+        output: u32::from(!hdr10),
         reference: REFERENCE,
         sdr_gamma: SDR_GAMMA,
         pad: 0,
@@ -652,11 +764,9 @@ pub(crate) fn record(
     true
 }
 
-/// The 10-bit codes of the 8-bit sRGB values of the layer's own panels
+/// The 10-bit codes of the 8-bit grey values of the layer's own panels
 /// (`crate::overlay`) in the HDR10 back buffer: their white at the
-/// interface's white. The panels' colours are not moved to BT.2020's
-/// primaries (their greys and white are exact; their few colours a little
-/// more saturated).
+/// interface's white. A colour that is not a grey goes by [`panel_colour`].
 pub(crate) fn panel_codes() -> [u16; 256] {
     static CODES: Mutex<Option<(u32, [u16; 256])>> = Mutex::new(None);
     let white = look().ui_white;
@@ -675,25 +785,129 @@ pub(crate) fn panel_codes() -> [u16; 256] {
     codes
 }
 
+/// BT.709 primaries to BT.2020's, linear light (the shader's matrix).
+const BT709_TO_BT2020: [[f32; 3]; 3] =
+    [[0.627_403_9, 0.329_283, 0.043_313_1], [0.069_097_3, 0.919_540_4, 0.011_362_3], [0.016_391_4, 0.088_013_3, 0.895_595_3]];
+/// And back.
+const BT2020_TO_BT709: [[f32; 3]; 3] =
+    [[1.660_491, -0.587_641_1, -0.072_849_9], [-0.124_550_5, 1.132_899_9, -0.008_349_4], [-0.018_150_8, -0.100_578_9, 1.118_729_7]];
+
+fn mul(m: &[[f32; 3]; 3], c: [f32; 3]) -> [f32; 3] {
+    [0usize, 1, 2].map(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2])
+}
+
+/// The texel of the HDR10 back buffer (ten bits a colour of PQ, BT.2020, the
+/// two alpha bits set) for a panel's 8-bit sRGB colour, its white at the
+/// interface's white.
+pub(crate) fn panel_colour(r: u8, g: u8, b: u8) -> u32 {
+    let white = look().ui_white;
+    let linear = [r, g, b].map(|v| (f32::from(v) / 255.0).powf(SDR_GAMMA));
+    let [r, g, b] = mul(&BT709_TO_BT2020, linear).map(|v| (pq(v.max(0.0) * white) * 1023.0).round() as u32);
+    r | g << 10 | b << 20 | 3 << 30
+}
+
+/// What the encoding of the layer's panels in an `R10G10B10A2` back buffer
+/// goes by beside its format: a panel drawn for one is drawn again for
+/// another (`crate::overlay`).
+pub(crate) fn panel_look() -> u32 {
+    if back_is_pq() { look().ui_white.to_bits() } else { 0 }
+}
+
 /// Whether the back buffer holds PQ: the layer's panels are encoded so.
 pub(crate) fn back_is_pq() -> bool {
     active() && HDR10.load(Ordering::Relaxed)
 }
 
+const PQ_M1: f32 = 0.159_301_76;
+const PQ_M2: f32 = 78.843_75;
+const PQ_C1: f32 = 0.835_937_5;
+const PQ_C2: f32 = 18.851_562;
+const PQ_C3: f32 = 18.6875;
+
 /// ST 2084: nits to a code value in [0, 1].
 fn pq(nits: f32) -> f32 {
-    const M1: f32 = 0.159_301_76;
-    const M2: f32 = 78.843_75;
-    const C1: f32 = 0.835_937_5;
-    const C2: f32 = 18.851_562;
-    const C3: f32 = 18.6875;
-    let y = (nits / 10000.0).clamp(0.0, 1.0).powf(M1);
-    ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)
+    let y = (nits / 10000.0).clamp(0.0, 1.0).powf(PQ_M1);
+    ((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y)).powf(PQ_M2)
+}
+
+/// ST 2084: a code value in [0, 1] to nits.
+fn pq_nits(code: f32) -> f32 {
+    let p = code.clamp(0.0, 1.0).powf(1.0 / PQ_M2);
+    ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1) * 10000.0
+}
+
+/// The shader's `RollOff`: an HDR colour relative to its SDR white, at most
+/// `top`, into SDR's range.
+fn roll_off(c: [f32; 3], top: f32) -> [f32; 3] {
+    const KNEE: f32 = 0.5;
+    let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    if y.is_nan() || y <= 0.0 {
+        return [0.0; 3];
+    }
+    let mut mapped = y;
+    if y > KNEE && top > 1.0 {
+        let span = 1.0 - KNEE;
+        let x = (y - KNEE) / span;
+        let w = (top - KNEE) / span;
+        mapped = KNEE + span * x * (1.0 + x / (w * w)) / (1.0 + x);
+    }
+    let mapped = mapped.min(1.0);
+    let scaled = c.map(|v| v * (mapped / y));
+    let hi = scaled[0].max(scaled[1]).max(scaled[2]);
+    let lo = scaled[0].min(scaled[1]).min(scaled[2]);
+    let mut keep = 1.0f32;
+    if hi > 1.0 {
+        keep = keep.min((1.0 - mapped) / (hi - mapped));
+    }
+    if lo < 0.0 {
+        keep = keep.min(mapped / (mapped - lo));
+    }
+    scaled.map(|v| mapped + (v - mapped) * keep)
+}
+
+/// The HDR10 back buffer's texels as 8-bit SDR, for a saved frame
+/// (`crate::capture`): the whole frame as it was written, the interface
+/// with it, rolled off as the pass rolls off the picture where the swap
+/// chain is SDR. Not what that SDR would have been: there the interface is
+/// laid over the picture after the roll-off and keeps its white, which
+/// cannot be told from the picture's here.
+pub(crate) struct ToSdr {
+    /// A 10-bit PQ code's nits.
+    nits: Box<[f32; 1024]>,
+    /// The 8-bit gamma code of a linear value in [0, 1], by its square root.
+    codes: Box<[u8; 4096]>,
+    paper_white: f32,
+    top: f32,
+}
+
+impl ToSdr {
+    pub(crate) fn new() -> Self {
+        let l = look();
+        let mut nits = Box::new([0.0; 1024]);
+        for (i, n) in nits.iter_mut().enumerate() {
+            *n = pq_nits(i as f32 / 1023.0);
+        }
+        let mut codes = Box::new([0; 4096]);
+        for (i, code) in codes.iter_mut().enumerate() {
+            let root = i as f32 / 4095.0;
+            *code = ((root * root).powf(1.0 / SDR_GAMMA) * 255.0).round() as u8;
+        }
+        // PsychoV's picture is below the peak already; rolled off the same,
+        // it is a little darker than shown.
+        ToSdr { nits, codes, paper_white: l.paper_white, top: l.peak.max(l.ui_white) / l.paper_white }
+    }
+
+    /// An `R10G10B10A2` texel of the back buffer as 8-bit red, green, blue.
+    pub(crate) fn rgb8(&self, texel: u32) -> [u8; 3] {
+        let bt2020 = [texel, texel >> 10, texel >> 20].map(|v| self.nits[(v & 0x3FF) as usize]);
+        let relative = mul(&BT2020_TO_BT709, bt2020).map(|v| v / self.paper_white);
+        roll_off(relative, self.top).map(|v| self.codes[(v.clamp(0.0, 1.0).sqrt() * 4095.0).round() as usize])
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::pq;
+    use super::*;
 
     #[test]
     fn pq_reference_points() {
@@ -702,5 +916,53 @@ mod tests {
         assert!((pq(100.0) - 0.508).abs() < 0.001);
         assert!((pq(203.0) - 0.58).abs() < 0.001);
         assert!((pq(10000.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pq_there_and_back() {
+        for nits in [0.01, 1.0, 100.0, 203.0, 1000.0, 4000.0, 10000.0] {
+            let back = pq_nits(pq(nits));
+            assert!((back - nits).abs() <= nits * 0.001, "{nits} came back as {back}");
+        }
+    }
+
+    #[test]
+    fn colour_spaces_by_their_dxgi_numbers() {
+        let ten = DXGI_FORMAT_R10G10B10A2_UNORM;
+        assert_eq!(decode(12, ten), DECODE_G2084_P2020);
+        assert_eq!(decode(14, ten), DECODE_G2084_P2020 | DECODE_STUDIO);
+        assert_eq!(decode(17, ten), DECODE_G22_P2020);
+        assert_eq!(decode(3, ten), DECODE_G22_P2020 | DECODE_STUDIO);
+        assert_eq!(decode(2, ten), DECODE_G22_P709 | DECODE_STUDIO);
+        assert_eq!(decode(2, DXGI_FORMAT_R8G8B8A8_UNORM), DECODE_G22_P709 | DECODE_STUDIO8);
+        assert!(space_is_full_pq(12) && !space_is_full_pq(14));
+        assert_eq!(decode(1, DXGI_FORMAT_R16G16B16A16_FLOAT), DECODE_G10_P709);
+        assert_eq!(decode(0, ten), DECODE_G22_P709);
+        assert_eq!(decode(0, DXGI_FORMAT_R16G16B16A16_FLOAT), DECODE_G10_P709);
+        // 13 is a YCbCr space: not RGB PQ.
+        assert_eq!(decode(13, ten), DECODE_G22_P709);
+        assert!(space_is_hdr(12) && space_is_hdr(14) && space_is_hdr(1));
+        assert!(!space_is_hdr(13) && !space_is_hdr(17) && !space_is_hdr(0));
+    }
+
+    #[test]
+    fn roll_off_keeps_the_low_and_lands_the_top_on_white() {
+        let top = 1000.0 / 203.0;
+        // Below the knee: as it is.
+        let low = roll_off([0.2, 0.3, 0.1], top);
+        assert!(low.iter().zip([0.2, 0.3, 0.1]).all(|(a, b)| (a - b).abs() < 1e-6));
+        // The top: white; and nothing above it.
+        assert!(roll_off([top; 3], top).iter().all(|v| (v - 1.0).abs() < 1e-4));
+        assert!(roll_off([2.0 * top; 3], top).iter().all(|v| (v - 1.0).abs() < 1e-4));
+        // Rising all the way, and inside the range for a saturated colour.
+        let mut last = 0.0;
+        for i in 1..=200 {
+            let y = top * i as f32 / 200.0;
+            let v = roll_off([y; 3], top)[0];
+            assert!(v >= last && v <= 1.0 + 1e-5, "{y} gave {v} after {last}");
+            last = v;
+        }
+        assert!(roll_off([4.0, -0.2, 0.1], top).iter().all(|v| (-1e-5..=1.0 + 1e-5).contains(v)));
+        assert_eq!(roll_off([0.0; 3], top), [0.0; 3]);
     }
 }

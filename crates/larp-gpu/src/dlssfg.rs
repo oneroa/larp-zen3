@@ -820,6 +820,10 @@ struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
+    /// The colour spaces (`DXGI_COLOR_SPACE_TYPE`) of the title's frame our
+    /// pictures are of: its picture's, then each plane's over it. For HDR
+    /// output (`crate::hdr`), which decodes each by its own.
+    spaces: Vec<u32>,
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
@@ -865,6 +869,7 @@ impl Presenting {
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
+            spaces: Vec::new(),
             fence,
             sent: 0,
             lists: Vec::new(),
@@ -960,8 +965,10 @@ impl Presenting {
         };
         let Ok(back) = back else { return };
         let (size, format) = self.window;
-        // Under HDR output every plane is drawn by the HDR pass (`crate::hdr`).
+        // Under HDR output every plane is drawn by the HDR pass (`crate::hdr`),
+        // decoded by the colour space it had when these pictures were made.
         let hdr = crate::hdr::active();
+        let spaces = self.spaces.clone();
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size && !hdr;
         // The layer's panel over the picture, if one shows: its buffer.
@@ -983,14 +990,18 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if hdr {
+                let by_hdr = hdr && {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    let planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> =
-                        std::iter::once((source, DXGI_FORMAT(pictures.made_for.2)))
-                            .chain(pictures.over.iter().map(|(plane, viewed)| (plane, *viewed)))
+                    let space_of = |i: usize| spaces.get(i).copied().unwrap_or(0);
+                    let planes: Vec<crate::hdr::Plane> =
+                        std::iter::once((source, DXGI_FORMAT(pictures.made_for.2), space_of(0)))
+                            .chain(pictures.over.iter().enumerate().map(|(i, (plane, viewed))| (plane, *viewed, space_of(i + 1))))
                             .collect();
-                    crate::hdr::record(host, list, &back, size, format, &planes);
-                } else if !whole || !pictures.over.is_empty() {
+                    crate::hdr::record(host, list, &back, size, format, &planes)
+                };
+                // Without HDR output, and where its pass drew nothing (it
+                // could not be made): the planes as they are.
+                if !by_hdr && (!whole || !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
@@ -1355,15 +1366,18 @@ fn switch(
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// pictures', which fits `shown`, and `back` the swap chain's (the same,
-/// but under HDR output, `crate::hdr`). True: its picture is shown by us,
+/// but under HDR output, `crate::hdr`); `spaces` are the colour spaces the
+/// title presents them in, `shown`'s and then each of `over`'s. True: its picture is shown by us,
 /// after the frames generated before it. False: the caller presents it as
 /// it always did (`plain`: it has to, the frame is read back at once), and
 /// nothing of ours waits to be shown.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
     over: &[Over],
+    spaces: &[u32],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -1389,6 +1403,15 @@ pub(crate) fn present(
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     p.window = (window, back);
+    if crate::hdr::active() && p.spaces.first() != spaces.first() {
+        // Nothing is generated between pictures of two encodings (the
+        // planes over them are not generated from).
+        p.anew = true;
+        p.earlier = None;
+    }
+    if p.spaces != spaces {
+        p.spaces = spaces.to_vec();
+    }
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
@@ -1442,6 +1465,7 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
+    let picture_space = spaces.first().copied().unwrap_or(0);
     let wanted = Made {
         generator,
         picture,
@@ -1449,7 +1473,7 @@ pub(crate) fn present(
         flags: match generator {
             Generator::Dlss => 0,
             Generator::Fsr => {
-                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
+                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format, picture_space)
             }
         },
     };
@@ -1535,6 +1559,7 @@ pub(crate) fn present(
                             output: &pictures.generated[0],
                             size,
                             format,
+                            space: picture_space,
                             render: inputs.render,
                             jitter: inputs.jitter,
                             vectors_scale: inputs.vectors_scale,
@@ -1625,6 +1650,14 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// Runs `f` while none of our presents runs: for what the caller does to
+/// the swap chain that a present on another thread must not meet (its HDR
+/// metadata, `crate::hdr`).
+pub(crate) fn held_still<R>(f: impl FnOnce() -> R) -> R {
+    let _presenting = held(&PRESENTING);
+    f()
 }
 
 /// The thread that shows the pictures that wait, each at its time.

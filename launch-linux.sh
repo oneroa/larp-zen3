@@ -53,6 +53,8 @@ Optional environment variables:
   LARP_SRC=/path/to/checkout           larp source checkout that larp.exe is compared with and --rebuild builds
                                        (default: this directory when it is one, else ./src)
   D3DCOMPILER_47=/path/to/dll          Native 64-bit d3dcompiler_47.dll (default: bin/, beside larp.exe, deps/)
+  NVIDIA=1|0                           NVIDIA setup for DLSS and Reflex (default: 1 when NVIDIA's kernel driver is loaded)
+  NVIDIA_WINE_DLL_DIR=/path/to/dir     Folder of the NVIDIA driver's nvngx.dll (default: nvidia/wine beside libGLX_nvidia.so.0)
   MESA_VK_DEVICE_SELECT=...            Optional Vulkan GPU selector (e.g. 1002:7550!)
   DXVK_FILTER_DEVICE_NAME=...          Optional DXGI GPU name filter
   VKD3D_FILTER_DEVICE_NAME=...         Optional vkd3d-proton GPU name filter
@@ -495,17 +497,133 @@ if [ -n "$STALE" ]; then
   echo "warning: $EXE_PATH $STALE. $STALE_ADVICE, or set LARP_EXE=$EXE_PATH to run this build without the warning." | tee -a "$LOG" >&2
 fi
 
+# NVIDIA's driver. This launcher starts Proton's wine itself, so what Proton's own `proton`
+# script does for an NVIDIA card is done here: the driver's NGX core (DLSS) and Proton's
+# dxvk-nvapi (Reflex, and what NGX asks the card through) go into the prefix, and DXVK
+# reports the card as NVIDIA's instead of an AMD one. On only where NVIDIA's kernel driver
+# is loaded: without it nothing here changes the environment or the prefix. NVIDIA=0 keeps
+# it off on a machine that has the driver but plays on another card (as does a
+# MESA_VK_DEVICE_SELECT that names another vendor's card); NVIDIA=1 forces it.
+NVIDIA_ON=0
+MESA_SELECT="${MESA_VK_DEVICE_SELECT:-}"
+MESA_SELECT="${MESA_SELECT,,}"
+case "${NVIDIA:-auto}" in
+  1)
+    NVIDIA_ON=1
+    NVIDIA_WHY="NVIDIA=1"
+    ;;
+  0)
+    NVIDIA_WHY="NVIDIA=0"
+    ;;
+  auto)
+    if [ ! -e /proc/driver/nvidia/version ]; then
+      NVIDIA_WHY="no NVIDIA kernel driver"
+    elif [[ "$MESA_SELECT" =~ ^[0-9a-f]{1,4}: ]] && [[ ! "$MESA_SELECT" =~ ^0*10de: ]]; then
+      NVIDIA_WHY="MESA_VK_DEVICE_SELECT names another vendor's card"
+    else
+      NVIDIA_ON=1
+      NVIDIA_WHY="kernel driver loaded"
+    fi
+    ;;
+  *)
+    echo "error: NVIDIA must be 1, 0 or auto (got '$NVIDIA')" >&2
+    exit 1
+    ;;
+esac
+
+# larp.exe loads _nvngx.dll, then nvngx.dll.
+has_ngx_core() { is_pe64 "$1/_nvngx.dll" || is_pe64 "$1/nvngx.dll"; }
+
+# The folder of the driver's Wine DLLs: nvidia/wine beside the libGLX_nvidia.so.0 the
+# loader would take, which is how Proton finds it, then where distributions are known to
+# put it.
+find_nvidia_wine_dir() {
+  local cands=() ld_dirs=() ldconfig_bin lib dir
+  # The loader looks in LD_LIBRARY_PATH before its cache.
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    IFS=: read -r -a ld_dirs <<< "$LD_LIBRARY_PATH"
+    for dir in "${ld_dirs[@]}"; do
+      if [ -n "$dir" ] && [ -e "$dir/libGLX_nvidia.so.0" ]; then
+        cands+=("$(dirname "$(readlink -f "$dir/libGLX_nvidia.so.0")")/nvidia/wine")
+      fi
+    done
+  fi
+  for ldconfig_bin in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
+    command -v "$ldconfig_bin" >/dev/null 2>&1 || continue
+    while IFS= read -r lib; do
+      [ -e "$lib" ] || continue
+      cands+=("$(dirname "$(readlink -f "$lib")")/nvidia/wine")
+    done < <("$ldconfig_bin" -p 2>/dev/null | awk '/libGLX_nvidia\.so\.0 / && /x86-64/ && sub(/^.* => /, "")')
+    break
+  done
+  cands+=(
+    /usr/lib/nvidia/wine
+    /usr/lib64/nvidia/wine
+    /usr/lib/x86_64-linux-gnu/nvidia/wine
+    /run/opengl-driver/lib/nvidia/wine
+  )
+  for dir in "${cands[@]}"; do
+    if has_ngx_core "$dir"; then
+      (cd "$dir" && pwd)
+      return 0
+    fi
+  done
+  return 1
+}
+
+NVIDIA_NGX_DIR=""
+NVAPI_DIR=""
+if [ "$NVIDIA_ON" -eq 1 ]; then
+  if [ -n "${NVIDIA_WINE_DLL_DIR:-}" ]; then
+    # A folder asked for by name has to be usable: a typo must not fall back silently.
+    if ! has_ngx_core "$NVIDIA_WINE_DLL_DIR"; then
+      echo "error: NVIDIA_WINE_DLL_DIR='$NVIDIA_WINE_DLL_DIR' has no 64-bit _nvngx.dll or nvngx.dll (unset it to have the launcher look for the driver's folder)" >&2
+      exit 1
+    fi
+    NVIDIA_NGX_DIR="$(cd "$NVIDIA_WINE_DLL_DIR" && pwd)"
+  else
+    NVIDIA_NGX_DIR="$(find_nvidia_wine_dir || true)"
+    if [ -z "$NVIDIA_NGX_DIR" ]; then
+      echo "warning: the NVIDIA driver's Wine DLLs (nvidia/wine/nvngx.dll) were not found, so DLSS will not be available. Install the driver's userspace package for your distribution, or set NVIDIA_WINE_DLL_DIR=/path/to/nvidia/wine." >&2
+    fi
+  fi
+  for nvapi_dir in \
+    "$PROTON_LIB/lib/wine/nvapi/x86_64-windows" \
+    "$PROTON_LIB/lib64/wine/nvapi/x86_64-windows" \
+    "$PROTON_LIB/lib64/wine/nvapi" \
+    "$PROTON_LIB/lib/wine/nvapi"; do
+    if is_pe64 "$nvapi_dir/nvapi64.dll"; then
+      NVAPI_DIR="$nvapi_dir"
+      break
+    fi
+  done
+  if [ -z "$NVAPI_DIR" ]; then
+    echo "warning: $PROTON ships no dxvk-nvapi (nvapi64.dll), so DLSS and Reflex will not be available. Use a Proton build that has it (Proton-CachyOS, GE-Proton, or Steam Proton)." >&2
+  fi
+fi
+
 # Wine / Proton runtime (set WINEDLLPATH before wineboot; leave LD_LIBRARY_PATH untouched)
 export WINEPREFIX="$HERE/prefix"
 export WINESERVER="$WINESERVER_BIN"
 export WINEDEBUG="${WINEDEBUG:-fixme-all}"
 export WINEFSYNC="${WINEFSYNC:-1}"
 export GLIBC_TUNABLES="glibc.pthread.rseq=0"
+NVAPI_OVERRIDES=""
+if [ -n "$NVAPI_DIR" ]; then
+  # With dxvk-nvapi there to answer, DXVK shows the card as NVIDIA's (it hides it otherwise).
+  NVAPI_OVERRIDES="nvapi64=n;nvofapi64=n;"
+  export DXVK_ENABLE_NVAPI="${DXVK_ENABLE_NVAPI:-1}"
+fi
+if [ -n "$NVIDIA_NGX_DIR" ]; then
+  # NGX reads this where it cannot ask the adapter for the driver's folder.
+  export NVIDIA_WINE_DLL_DIR="$NVIDIA_NGX_DIR"
+fi
 # Our overrides always win: Steam (non-Steam shortcut, Game Mode) exports its own WINEDLLOVERRIDES
 # (e.g. dxgi=n); an inherited d3d12=b or dxgi=b would leave Wine's builtin D3D12 without a host device.
-# Inherited entries for the DLLs we own are dropped; the rest are kept.
+# Inherited entries for the DLLs we own are dropped; the rest are kept. With dxvk-nvapi in the
+# prefix, its two DLLs are owned as well.
 larp_dll_overrides() {
-  local own='d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3d11=n,b;d3dcompiler_47=n,b;mmdevapi=b;winemenubuilder.exe=d'
+  local own="d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3d11=n,b;d3dcompiler_47=n,b;${NVAPI_OVERRIDES}mmdevapi=b;winemenubuilder.exe=d"
   local kept="" entry name entries=()
   # Split into an array, not by an unquoted expansion: Wine takes entries such as
   # '*dxgi=n', which the shell would otherwise match against the files in this directory.
@@ -514,6 +632,7 @@ larp_dll_overrides() {
     name=${entry%%=*}
     case "$name" in
       d3d12|d3d12core|dxgi|d3d11|d3dcompiler_47|mmdevapi|winemenubuilder.exe|'') ;;
+      nvapi64|nvofapi64) [ -n "$NVAPI_OVERRIDES" ] || kept="${kept:+$kept;}$entry" ;;
       *) kept="${kept:+$kept;}$entry" ;;
     esac
   done
@@ -735,6 +854,71 @@ for fsr4_cand in "$HERE/fsr4/amdxcffx64.dll" "$HERE/bin/fsr/amdxcffx64.dll"; do
   fi
 done
 
+# NVIDIA: the driver's NGX core and Proton's dxvk-nvapi, where larp.exe loads them by name.
+# The launcher lists its own copies with their checksums. One that still is what it put
+# there follows its source (the NGX core has to match the driver) and leaves the prefix
+# when NVIDIA setup is off or the source is gone. Anything else found in their place is
+# not the launcher's: it is set aside first and comes back afterwards. One put over the
+# launcher's copy later is left alone, and stays listed (with the checksum it does not
+# have) so that it is still known as that at the next start.
+MANAGED_NVIDIA_FILE="$WINEPREFIX/.larp-managed-nvidia"
+PREV_MANAGED_NVIDIA=""
+if [ -f "$MANAGED_NVIDIA_FILE" ]; then
+  PREV_MANAGED_NVIDIA="$(cat "$MANAGED_NVIDIA_FILE")"
+fi
+file_sha256() { sha256sum -- "$1" 2>/dev/null | cut -d' ' -f1; }
+NEW_MANAGED_NVIDIA=()
+for nv_dll in _nvngx.dll nvngx.dll nvapi64.dll nvofapi64.dll; do
+  case "$nv_dll" in
+    *nvngx.dll) nv_src="${NVIDIA_NGX_DIR:+$NVIDIA_NGX_DIR/$nv_dll}" ;;
+    *) nv_src="${NVAPI_DIR:+$NVAPI_DIR/$nv_dll}" ;;
+  esac
+  nv_dst="$SYS32/$nv_dll"
+  nv_saved="$nv_dst.larp-saved"
+  nv_hash="$(printf '%s\n' "$PREV_MANAGED_NVIDIA" | awk -v n="$nv_dll" '$1 == n { print $2; exit }')"
+  nv_ours=0
+  if [ -n "$nv_hash" ] && [ -f "$nv_dst" ] && [ ! -L "$nv_dst" ] && [ "$(file_sha256 "$nv_dst")" = "$nv_hash" ]; then
+    nv_ours=1
+  fi
+  if [ -n "$nv_src" ] && is_pe64 "$nv_src"; then
+    if [ "$nv_ours" -eq 0 ] && { [ -e "$nv_dst" ] || [ -L "$nv_dst" ]; }; then
+      if [ -f "$nv_dst" ] && [ ! -L "$nv_dst" ] && cmp -s "$nv_src" "$nv_dst"; then
+        if [ -n "$nv_hash" ]; then
+          # Where the launcher had a copy, this very DLL is its own: a start that was
+          # stopped between the copy and the list leaves it like this.
+          NEW_MANAGED_NVIDIA+=("$nv_dll $(file_sha256 "$nv_dst")")
+        fi
+        continue # Otherwise it was put there by someone else and stays theirs.
+      fi
+      if [ -z "$nv_hash" ] && [ ! -e "$nv_saved" ] && [ ! -L "$nv_saved" ]; then
+        mv -f "$nv_dst" "$nv_saved"
+      else
+        if [ -n "$nv_hash" ]; then
+          NEW_MANAGED_NVIDIA+=("$nv_dll $nv_hash")
+        fi
+        echo "warning: $nv_dst is not the launcher's copy and is left as it is; delete it to have the launcher install $nv_src" >&2
+        continue
+      fi
+    fi
+    install_if_changed "$nv_src" "$nv_dst" 1
+    NEW_MANAGED_NVIDIA+=("$nv_dll $(file_sha256 "$nv_dst")")
+  else
+    if [ "$nv_ours" -eq 1 ]; then
+      rm -f "$nv_dst"
+    elif [ -n "$nv_hash" ] && { [ -e "$nv_dst" ] || [ -L "$nv_dst" ]; }; then
+      NEW_MANAGED_NVIDIA+=("$nv_dll $nv_hash")
+    fi
+    if [ ! -e "$nv_dst" ] && [ ! -L "$nv_dst" ] && { [ -e "$nv_saved" ] || [ -L "$nv_saved" ]; }; then
+      mv -f "$nv_saved" "$nv_dst"
+    fi
+  fi
+done
+if [ ${#NEW_MANAGED_NVIDIA[@]} -gt 0 ]; then
+  printf '%s\n' "${NEW_MANAGED_NVIDIA[@]}" > "$MANAGED_NVIDIA_FILE"
+else
+  rm -f "$MANAGED_NVIDIA_FILE"
+fi
+
 printf '%s\n' "$PROTON_ID" > "$RUNNER_STAMP"
 
 if [ -n "$LOCK_FD" ]; then
@@ -920,6 +1104,7 @@ echo "Log: $LOG (symlink: $HERE/logs/play.log)"
   echo "[launcher] dxgi=$DXGI_SRC"
   echo "[launcher] display=$WAYLAND_MODE hdr=${USER_HDR:-auto} peak=${USER_HDR_PEAK:-1000} paper_white=${USER_HDR_PAPER_WHITE:-203} tonemap=${USER_HDR_TONEMAP:-title} DXVK_HDR=${DXVK_HDR:-unset}"
   echo "[launcher] libvkd3d=${VKD3D_SRC:-none}"
+  echo "[launcher] nvidia=$NVIDIA_ON ($NVIDIA_WHY) ngx=${NVIDIA_NGX_DIR:-none} nvapi=${NVAPI_DIR:-none}"
   echo "[launcher] WINEDLLPATH=${WINEDLLPATH:-unset}"
 } >> "$LOG"
 

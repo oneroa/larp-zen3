@@ -858,8 +858,9 @@ done
 # The launcher lists its own copies with their checksums. One that still is what it put
 # there follows its source (the NGX core has to match the driver) and leaves the prefix
 # when NVIDIA setup is off or the source is gone. Anything else found in their place is
-# not the launcher's: it is set aside first and comes back afterwards, and one put over
-# the launcher's copy later is left alone.
+# not the launcher's: it is set aside first and comes back afterwards. One put over the
+# launcher's copy later is left alone, and stays listed (with the checksum it does not
+# have) so that it is still known as that at the next start.
 MANAGED_NVIDIA_FILE="$WINEPREFIX/.larp-managed-nvidia"
 PREV_MANAGED_NVIDIA=""
 if [ -f "$MANAGED_NVIDIA_FILE" ]; then
@@ -882,11 +883,19 @@ for nv_dll in _nvngx.dll nvngx.dll nvapi64.dll nvofapi64.dll; do
   if [ -n "$nv_src" ] && is_pe64 "$nv_src"; then
     if [ "$nv_ours" -eq 0 ] && { [ -e "$nv_dst" ] || [ -L "$nv_dst" ]; }; then
       if [ -f "$nv_dst" ] && [ ! -L "$nv_dst" ] && cmp -s "$nv_src" "$nv_dst"; then
-        continue # This very DLL, put there by someone else: it stays theirs.
+        if [ -n "$nv_hash" ]; then
+          # Where the launcher had a copy, this very DLL is its own: a start that was
+          # stopped between the copy and the list leaves it like this.
+          NEW_MANAGED_NVIDIA+=("$nv_dll $(file_sha256 "$nv_dst")")
+        fi
+        continue # Otherwise it was put there by someone else and stays theirs.
       fi
-      if [ ! -e "$nv_saved" ] && [ ! -L "$nv_saved" ]; then
+      if [ -z "$nv_hash" ] && [ ! -e "$nv_saved" ] && [ ! -L "$nv_saved" ]; then
         mv -f "$nv_dst" "$nv_saved"
       else
+        if [ -n "$nv_hash" ]; then
+          NEW_MANAGED_NVIDIA+=("$nv_dll $nv_hash")
+        fi
         echo "warning: $nv_dst is not the launcher's copy and is left as it is; delete it to have the launcher install $nv_src" >&2
         continue
       fi
@@ -896,6 +905,8 @@ for nv_dll in _nvngx.dll nvngx.dll nvapi64.dll nvofapi64.dll; do
   else
     if [ "$nv_ours" -eq 1 ]; then
       rm -f "$nv_dst"
+    elif [ -n "$nv_hash" ] && { [ -e "$nv_dst" ] || [ -L "$nv_dst" ]; }; then
+      NEW_MANAGED_NVIDIA+=("$nv_dll $nv_hash")
     fi
     if [ ! -e "$nv_dst" ] && [ ! -L "$nv_dst" ] && { [ -e "$nv_saved" ] || [ -L "$nv_saved" ]; }; then
       mv -f "$nv_saved" "$nv_dst"

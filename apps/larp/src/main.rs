@@ -13,6 +13,7 @@ mod mips;
 mod pieces;
 mod run;
 mod shader;
+mod stamp;
 mod subrender;
 mod translate;
 
@@ -24,7 +25,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "larp",
-    version,
+    version = stamp::VERSION,
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {

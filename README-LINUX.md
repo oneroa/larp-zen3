@@ -57,6 +57,18 @@ Copy `launch-linux.sh` (and your freshly built `larp.exe` into `bin/larp.exe`) i
 GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
 ```
 
+### Which build runs
+
+`larp.exe` records the commit it was built from, followed by `-dirty` when the source differed from that commit (an edited README does not count). It shows it in the window title after `larp`, on the first line of its output (`larp           14f14a4`) and in `larp.exe --version`; a build made outside a git checkout says `unknown`.
+
+The launcher runs `bin/larp.exe` when there is one, whatever was pulled or built since. When the source is at hand (the launcher is run from the checkout, a checkout is in `src/` beside it, or `LARP_SRC` names one), it reads that record from the file and warns when `larp.exe` is not the build of that source: built from another commit, built with or without uncommitted changes the source does not share, or older than the build in `target/`. To build the source and run the result in one step:
+
+```bash
+./launch-linux.sh --rebuild
+```
+
+It runs `build.sh` with the environment it was given, replaces `bin/larp.exe` when there is one, and starts that build. `LARP_EXE=/path/to/larp.exe` runs a build chosen on purpose, without the comparison.
+
 Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `data/`, `logs/` and `prefix/` each get a `.gitignore` holding only `*`, and a game directory placed inside the checkout is added to the clone's own `.git/info/exclude`. `larp.exe` refuses to write game-derived data into any other existing directory of the checkout; point `LARP_CACHE_DIR` or `LARP_DATA_DIR` outside it, at a directory that does not exist yet (it is created with that `.gitignore`), or at one that already holds it.
 
 ### Native `d3dcompiler_47.dll` (host ray tracing)

@@ -9,6 +9,7 @@ usage() {
 Usage:
   GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
   ./launch-linux.sh --game-dir "/path/to/GTA6-Xbox-v1.0.2.1"
+  ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
 
 Or write the game directory path into game-dir.txt next to this script.
 
@@ -47,7 +48,9 @@ Optional environment variables:
   DSP_PASS_MAX_IR=65536                Max impulse-response length in floats for DSP_PASS=4
   DSP_PHONE=300,3400|0                 Phone speaker band-pass in Hz, or 0 for dry voice
   DSP_LOG=1                            Log audio DSP stream activations and phone block peaks
-  LARP_EXE=/path/to/larp.exe           Override larp.exe path
+  LARP_EXE=/path/to/larp.exe           Override larp.exe path (and run it without comparing it to the source)
+  LARP_SRC=/path/to/checkout           larp source checkout that larp.exe is compared with and --rebuild builds
+                                       (default: this directory when it is one, else ./src)
   D3DCOMPILER_47=/path/to/dll          Native 64-bit d3dcompiler_47.dll (default: bin/, beside larp.exe, deps/)
   MESA_VK_DEVICE_SELECT=...            Optional Vulkan GPU selector (e.g. 1002:7550!)
   DXVK_FILTER_DEVICE_NAME=...          Optional DXGI GPU name filter
@@ -55,12 +58,17 @@ Optional environment variables:
 EOF
 }
 
+REBUILD=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --game-dir)
       [ $# -ge 2 ] || { echo "error: --game-dir requires a path" >&2; exit 1; }
       GAME_DIR="$2"
       shift 2
+      ;;
+    --rebuild)
+      REBUILD=1
+      shift
       ;;
     -h|--help)
       usage
@@ -85,16 +93,54 @@ if [ -z "${GAME_DIR:-}" ] || [ ! -f "$GAME_DIR/game_scarlett_master.exe" ]; then
 fi
 GAME_DIR="$(cd "$GAME_DIR" && pwd)"
 
+# The source larp.exe is built from, when it is at hand: the checkout LARP_SRC names, else
+# this directory when the launcher is run from a checkout, else one kept in ./src.
+SRC_DIR="${LARP_SRC:-}"
+if [ -n "$SRC_DIR" ]; then
+  if [ ! -f "$SRC_DIR/.larp-root" ] || [ ! -f "$SRC_DIR/build.sh" ]; then
+    echo "error: LARP_SRC='$SRC_DIR' is not a larp source checkout (it has no .larp-root and build.sh)" >&2
+    exit 1
+  fi
+elif [ -f "$HERE/.larp-root" ]; then
+  SRC_DIR="$HERE"
+elif [ -f "$HERE/src/.larp-root" ]; then
+  SRC_DIR="$HERE/src"
+fi
+SRC_EXE=""
+if [ -n "$SRC_DIR" ]; then
+  SRC_DIR="$(cd "$SRC_DIR" && pwd)"
+  SRC_EXE="${CARGO_TARGET_DIR:-$SRC_DIR/target}/x86_64-pc-windows-msvc/release/larp.exe"
+fi
+
 EXE_PATH="${LARP_EXE:-}"
+if [ "$REBUILD" = 1 ]; then
+  if [ -n "$EXE_PATH" ]; then
+    echo "error: --rebuild runs the larp.exe it builds, so it cannot be used with LARP_EXE" >&2
+    exit 1
+  fi
+  if [ -z "$SRC_DIR" ]; then
+    echo "error: --rebuild needs the larp source: run the launcher from a checkout, keep one in $HERE/src, or set LARP_SRC=/path/to/checkout" >&2
+    exit 1
+  fi
+  if [ -f "$BIN/larp.exe" ]; then
+    # The launcher runs bin/larp.exe when there is one, so the new build takes its place.
+    "$SRC_DIR/build.sh" --deploy "$BIN"
+  else
+    "$SRC_DIR/build.sh"
+    EXE_PATH="${SRC_EXE%/release/larp.exe}/${PROFILE:-release}/larp.exe"
+  fi
+fi
 if [ -z "$EXE_PATH" ]; then
   if [ -f "$BIN/larp.exe" ]; then
     EXE_PATH="$BIN/larp.exe"
   elif [ -f "$HERE/target/x86_64-pc-windows-msvc/release/larp.exe" ]; then
     EXE_PATH="$HERE/target/x86_64-pc-windows-msvc/release/larp.exe"
+  elif [ -n "$SRC_EXE" ] && [ -f "$SRC_EXE" ]; then
+    EXE_PATH="$SRC_EXE"
   fi
 fi
 if [ -z "$EXE_PATH" ] || [ ! -f "$EXE_PATH" ]; then
-  echo "error: larp.exe not found (checked $BIN/larp.exe and target/x86_64-pc-windows-msvc/release/larp.exe; run ./build.sh or set LARP_EXE=...)" >&2
+  echo "error: larp.exe not found (checked $BIN/larp.exe and target/x86_64-pc-windows-msvc/release/larp.exe; run ./build.sh, use --rebuild, or set LARP_EXE=...)" >&2
   exit 1
 fi
 EXE_PATH="$(cd "$(dirname "$EXE_PATH")" && pwd)/$(basename "$EXE_PATH")"
@@ -403,6 +449,50 @@ else
   : > "$LOG"
 fi
 ln -sfn "$(basename "$LOG")" "$HERE/logs/play.log"
+
+# Which build runs. larp.exe carries the commit it was built from, with -dirty after it when
+# the source differed from that commit (apps/larp/src/stamp.rs), and the launcher reads that
+# out of the file. With the source at hand it says when larp.exe is not the build of that
+# source: bin/larp.exe is what runs when it exists, whatever was pulled or built since.
+# LARP_EXE names a build on purpose, so one given that way is not compared.
+# SOURCE_PATHS is what counts as source, as in apps/larp/build.rs (SOURCE).
+SOURCE_PATHS=(apps crates shaders Cargo.toml Cargo.lock rust-toolchain.toml .cargo)
+EXE_STAMP="$(LC_ALL=C grep -a -o -m 1 'larp-build-stamp:[0-9a-f]\{40\}\(-dirty\)\{0,1\};' -- "$EXE_PATH" 2>/dev/null | head -n 1 || true)"
+EXE_STAMP="${EXE_STAMP#larp-build-stamp:}"
+EXE_STAMP="${EXE_STAMP%;}"
+EXE_COMMIT="${EXE_STAMP%-dirty}"
+EXE_BUILD="unknown"
+if [ -n "$EXE_STAMP" ]; then
+  EXE_BUILD="${EXE_COMMIT:0:7}${EXE_STAMP#"$EXE_COMMIT"}"
+fi
+STALE=""
+STALE_ADVICE="Run $0 --rebuild to build that source and run it"
+if [ -z "${LARP_EXE:-}" ] && [ -n "$SRC_DIR" ] && command -v git >/dev/null 2>&1 \
+    && SRC_TOP="$(git -C "$SRC_DIR" rev-parse --show-toplevel 2>/dev/null)" && [ "$SRC_TOP" -ef "$SRC_DIR" ] \
+    && SRC_COMMIT="$(git -C "$SRC_DIR" rev-parse --verify HEAD 2>/dev/null)"; then
+  SRC_CHANGED="$(git -C "$SRC_DIR" --no-optional-locks status --porcelain --untracked-files=normal -- "${SOURCE_PATHS[@]}" 2>/dev/null | head -n 1 || true)"
+  if [ -z "$EXE_STAMP" ]; then
+    STALE="does not say which commit it was built from, so it may not be a build of the source in $SRC_DIR (at ${SRC_COMMIT:0:7})"
+  elif [ "$EXE_COMMIT" != "$SRC_COMMIT" ]; then
+    APART=""
+    if git -C "$SRC_DIR" merge-base --is-ancestor "$EXE_COMMIT" "$SRC_COMMIT" 2>/dev/null; then
+      APART=", $(git -C "$SRC_DIR" rev-list --count "$EXE_COMMIT..$SRC_COMMIT") commits later"
+    elif git -C "$SRC_DIR" merge-base --is-ancestor "$SRC_COMMIT" "$EXE_COMMIT" 2>/dev/null; then
+      APART=", $(git -C "$SRC_DIR" rev-list --count "$SRC_COMMIT..$EXE_COMMIT") commits earlier"
+      STALE_ADVICE="larp.exe is the newer of the two: $0 --rebuild would go back to that source"
+    fi
+    STALE="was built from commit ${EXE_COMMIT:0:7}, and the source in $SRC_DIR is at ${SRC_COMMIT:0:7}$APART"
+  elif [ "$EXE_STAMP" = "$EXE_COMMIT" ] && [ -n "$SRC_CHANGED" ]; then
+    STALE="was built from commit ${EXE_COMMIT:0:7} as committed, and the source in $SRC_DIR has uncommitted changes"
+  elif [ "$EXE_STAMP" != "$EXE_COMMIT" ] && [ -z "$SRC_CHANGED" ]; then
+    STALE="was built with uncommitted changes that the source in $SRC_DIR (at ${SRC_COMMIT:0:7}) does not have"
+  elif [ -f "$SRC_EXE" ] && [ "$SRC_EXE" -nt "$EXE_PATH" ] && ! cmp -s -- "$SRC_EXE" "$EXE_PATH"; then
+    STALE="is older than the build in $SRC_EXE"
+  fi
+fi
+if [ -n "$STALE" ]; then
+  echo "warning: $EXE_PATH $STALE. $STALE_ADVICE, or set LARP_EXE=$EXE_PATH to run this build without the warning." | tee -a "$LOG" >&2
+fi
 
 # Wine / Proton runtime (set WINEDLLPATH before wineboot; leave LD_LIBRARY_PATH untouched)
 export WINEPREFIX="$HERE/prefix"
@@ -781,6 +871,7 @@ cd "$HERE"
 echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto})" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 {
+  echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
   echo "[launcher] proton=$PROTON"
   echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET"
   echo "[launcher] vkd3d-proton=$VKD3D_PROTON_USED"
@@ -825,7 +916,7 @@ if [ "$rc" -ne 0 ]; then
     if grep -qE 'c0000135|import_dll' <<< "$RUN_LOG"; then
       echo "----------------------------------------------------------------"
       echo "Hint: Missing Windows DLL (0xc0000135). See import_dll lines above."
-    elif [ "$NETNS_MODE" = "isolated" ] && [ "$ELAPSED" -lt 10 ] && ! grep -qE '^build[[:space:]]' <<< "$RUN_LOG"; then
+    elif [ "$NETNS_MODE" = "isolated" ] && [ "$ELAPSED" -lt 10 ] && ! grep -qE '^(larp|build)[[:space:]]' <<< "$RUN_LOG"; then
       # larp.exe prints its "build" line first: without one, Wine did not get it running,
       # which the namespace can cause. A crash after that line is not the namespace's.
       echo "----------------------------------------------------------------"

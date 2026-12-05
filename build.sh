@@ -525,4 +525,7 @@ if [ -n "$DEPLOY_DIR" ]; then
     fi
     echo "Deployed to: $DEPLOY_DIR/d3dcompiler_47.dll"
   fi
+elif [ -f "$HERE/bin/larp.exe" ] && ! cmp -s -- "$OUT_BIN" "$HERE/bin/larp.exe"; then
+  # launch-linux.sh runs bin/larp.exe when there is one, not the build in target/.
+  echo "note: $HERE/bin/larp.exe is another build, and it is the one launch-linux.sh runs. To run this build: ./build.sh --deploy bin, or ./launch-linux.sh --rebuild" >&2
 fi

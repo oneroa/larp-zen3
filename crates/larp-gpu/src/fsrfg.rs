@@ -275,7 +275,40 @@ impl Context {
         let mut handle: ffx::Context = std::ptr::null_mut();
         // SAFETY: a chain of descriptions that live until the call returns;
         // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+        let mut result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+        if result != OK || handle.is_null() {
+            #[repr(C)]
+            struct OverrideVersion {
+                header: Header,
+                version_id: u64,
+            }
+            const OVERRIDE_VERSION: u64 = 5;
+            for (id, name) in ffx::versions(ffx::CREATE_FRAMEGENERATION).into_iter().skip(1) {
+                let mut backend2 = ffx::backend().ok_or("no host device")?;
+                let mut ov = OverrideVersion {
+                    header: Header { kind: OVERRIDE_VERSION, next: &mut backend2.header },
+                    version_id: id,
+                };
+                let mut version2 = CreateVersion {
+                    header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut ov.header },
+                    version: HEADERS_VERSION,
+                };
+                let mut desc2 = CreateDesc {
+                    header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version2.header },
+                    flags,
+                    display: size,
+                    max_render: render,
+                    format: ffx::surface_format(format),
+                };
+                handle = std::ptr::null_mut();
+                // SAFETY: chain of descriptions that live until the call returns.
+                result = unsafe { (api.create)(&mut handle, &mut desc2.header, std::ptr::null()) };
+                if result == OK && !handle.is_null() {
+                    tracing::info!(provider = %name, "FSR frame generation: fell back to alternate provider");
+                    break;
+                }
+            }
+        }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }

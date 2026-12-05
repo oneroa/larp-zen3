@@ -3,6 +3,9 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="$HERE/bin"
+SONY_PAD="${SONY_PAD:-0}"
+DUALSENSE_ICONS="${DUALSENSE_ICONS:-0}"
+SPEAKER="${SPEAKER:-0}"
 
 usage() {
   cat <<'EOF' >&2

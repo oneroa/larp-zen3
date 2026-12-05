@@ -3,7 +3,10 @@
 //! handler (slot 7 of the pad class vtable, `base + 0x65f1cf0 -> base + 0xc16250`).
 //!
 //! Enabled automatically alongside `sony_pad` (set `LARP_SONY_PAD=0` to disable,
-//! `LARP_PAD_EFFECTS_LOG=1` to log observed effect kinds).
+//! `LARP_PAD_EFFECTS_LOG=1` to log observed effect kinds and each change of a
+//! trigger's effect). With it come two ports of the PS5 build's pad code that
+//! act while a DualSense is the active pad: the R2 notch in vehicles
+//! ([`crate::vehicle_notch`]) and the PS5 rumble curve ([`crate::ps5_rumble`]).
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -74,10 +77,12 @@ extern "system" fn hook(pad: usize, list: *const EffectList) {
     // SAFETY: the title passes its effect list; each item is an object whose
     // vtable[1] returns its kind, followed by at least 24 bytes of fields.
     unsafe {
+        crate::vehicle_notch::set_pad(pad);
         if !list.is_null() {
             let list = &*list;
             if !list.items.is_null() && list.count > 0 && list.count < 256 {
                 let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let before = state.triggers;
                 for i in 0..list.count as usize {
                     let effect = *list.items.add(i);
                     if effect.is_null() {
@@ -101,6 +106,13 @@ extern "system" fn hook(pad: usize, list: *const EffectList) {
                                 fields = format_args!("{fields:02x?}"),
                                 "pad effect"
                             );
+                        }
+                    }
+                }
+                if LOG.load(Ordering::Relaxed) {
+                    for (i, name) in ["L2", "R2"].iter().enumerate() {
+                        if state.triggers[i] != before[i] {
+                            tracing::info!(trigger = name, effect = ?state.triggers[i], "pad effect: trigger changed");
                         }
                     }
                 }
@@ -151,6 +163,11 @@ pub unsafe fn install(hash_known: bool, base: usize, size: usize) {
     }
     sony_pad::start();
     tracing::info!(log, "pad effects: hooked title pad_effects vtable for Sony light bar & triggers");
+    // SAFETY: as for this function.
+    unsafe {
+        crate::vehicle_notch::install(base, size, log);
+        crate::ps5_rumble::install(base, size);
+    }
 }
 
 #[cfg(test)]

@@ -500,7 +500,22 @@ export WINESERVER="$WINESERVER_BIN"
 export WINEDEBUG="${WINEDEBUG:-fixme-all}"
 export WINEFSYNC="${WINEFSYNC:-1}"
 export GLIBC_TUNABLES="glibc.pthread.rseq=0"
-export WINEDLLOVERRIDES="d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3dcompiler_47=n,b;mmdevapi=b;winemenubuilder.exe=d${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+# Our overrides always win: Steam (non-Steam shortcut, Game Mode) exports its own WINEDLLOVERRIDES
+# (e.g. dxgi=n); an inherited d3d12=b or dxgi=b would leave Wine's builtin D3D12 without a host device.
+# Inherited entries for the DLLs we own are dropped; the rest are kept.
+larp_dll_overrides() {
+  local own='d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3d11=n,b;d3dcompiler_47=n,b;mmdevapi=b;winemenubuilder.exe=d'
+  local kept="" entry name IFS=';'
+  for entry in ${1:-}; do
+    name=${entry%%=*}
+    case "$name" in
+      d3d12|d3d12core|dxgi|d3d11|d3dcompiler_47|mmdevapi|winemenubuilder.exe|'') ;;
+      *) kept="${kept:+$kept;}$entry" ;;
+    esac
+  done
+  printf '%s\n' "${kept:+$kept;}$own"
+}
+export WINEDLLOVERRIDES="$(larp_dll_overrides "${WINEDLLOVERRIDES:-}")"
 export DISABLE_LSFGVK=1
 
 DLLPATHS=()
@@ -720,6 +735,22 @@ printf '%s\n' "$PROTON_ID" > "$RUNNER_STAMP"
 
 if [ -n "$LOCK_FD" ]; then
   exec {LOCK_FD}>&-
+fi
+
+# A launch via a Steam (non-Steam-game) shortcut injects its own Fossilize capture layer
+# (ENABLE_VK_LAYER_VALVE_steam_fossilize_1=1, STEAM_FOSSILIZE_DUMP_PATH=...) and its
+# own MESA_SHADER_CACHE_DIR/MAX_SIZE (Steam's shadercache, usually 5G), which an
+# inherited ${VAR:-default} below would keep. The Fossilize layer re-records every
+# one of larp's ~83,600 recreated pipelines on each boot (a ~244 MB .foz dump per
+# run, Steam's own, never read back here) and costs CPU per pipeline creation for
+# no benefit; Steam's cache override starves larp's own Mesa shader cache of its
+# directory and size. Both are undone unless LARP_KEEP_STEAM_MESA_CACHE=1 asks to
+# keep Steam's cache (the Fossilize layer is always disabled; it is never useful
+# to this launcher).
+export DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1
+for k in $(env | grep -o '^STEAM_FOSSILIZE_[A-Z0-9_]*' || true); do unset "$k"; done
+if [ "${LARP_KEEP_STEAM_MESA_CACHE:-0}" != "1" ]; then
+  unset MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE
 fi
 
 # Vulkan / Mesa / vkd3d-proton settings

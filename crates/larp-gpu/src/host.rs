@@ -12308,9 +12308,14 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // Under HDR output (`crate::hdr`) the swap chain is HDR10 whatever
+        // the title's format, and every plane is drawn by the HDR pass.
+        let hdr = crate::hdr::active();
+        let picture_format = format;
+        let format = if hdr { crate::hdr::FORMAT } else { picture_format };
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not.
-        let whole = own == (width, height);
+        let whole = own == (width, height) && !hdr;
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -12346,6 +12351,9 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    if hdr {
+                        crate::hdr::prepare(&p.swap_chain);
+                    }
                     tracing::info!(
                         width,
                         height,
@@ -12361,11 +12369,15 @@ impl Host {
                 }
             }
         }
+        // The swap chain's HDR10 metadata after a change of the look.
+        if hdr {
+            crate::hdr::refresh(&p.swap_chain);
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+        if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], picture_format, format, read_now) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -12422,11 +12434,18 @@ impl Host {
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                }
-                for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                if hdr {
+                    let planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> = std::iter::once((texture, picture_format))
+                        .chain(over.iter().map(|plane| (&plane.0.texture, plane.1)))
+                        .collect();
+                    crate::hdr::record(self, list, &back, [width, height], format, &planes);
+                } else {
+                    if !whole {
+                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    }
+                    for plane in &over {
+                        crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    }
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -12532,6 +12551,7 @@ impl Host {
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            let hdr10 = crate::hdr::active() && crate::hdr::prepare(&swap_chain);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -12552,6 +12572,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                hdr10,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");

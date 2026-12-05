@@ -73,6 +73,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+pub mod hdr;
 mod host;
 mod indirect;
 pub mod list;

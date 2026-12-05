@@ -1,7 +1,8 @@
 target/
 prefix/
 cache/
-data/
+data/*
+!data/dualsense-icons/
 logs/
 game-dir.txt
 options.ini

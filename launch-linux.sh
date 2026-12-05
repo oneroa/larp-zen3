@@ -35,6 +35,7 @@ Optional environment variables:
   DSP_PHONE=300,3400|0                 Phone speaker band-pass in Hz, or 0 for dry voice
   DSP_LOG=1                            Log audio DSP stream activations and phone block peaks
   LARP_EXE=/path/to/larp.exe           Override larp.exe path
+  D3DCOMPILER_47=/path/to/dll          Native 64-bit d3dcompiler_47.dll (default: bin/, beside larp.exe, deps/)
   MESA_VK_DEVICE_SELECT=...            Optional Vulkan GPU selector (e.g. 1002:7550!)
   DXVK_FILTER_DEVICE_NAME=...          Optional DXGI GPU name filter
   VKD3D_FILTER_DEVICE_NAME=...         Optional vkd3d-proton GPU name filter
@@ -485,6 +486,71 @@ if [ -z "$DXGI_SRC" ]; then
   exit 1
 fi
 install_if_changed "$DXGI_SRC" "$SYS32/dxgi.dll" 1
+
+# larp.exe compiles its host ray-tracing compute shaders with d3dcompiler_47. Wine's
+# builtin compiler (libvkd3d-shader) is reported to fail on them (Load4 and InterlockedAdd
+# on RWByteAddressBuffer, E5005), which turns host ray tracing off (degraded lighting). A
+# native 64-bit Microsoft d3dcompiler_47.dll named by D3DCOMPILER_47, or found in bin/,
+# beside larp.exe or in deps/, is installed into the prefix. The launcher keeps track of
+# its own copy: what was there before comes back when the source is gone.
+MANAGED_D3DCOMPILER_FILE="$WINEPREFIX/.larp-managed-d3dcompiler"
+PREFIX_D3DCOMPILER="$SYS32/d3dcompiler_47.dll"
+SAVED_D3DCOMPILER="$SYS32/d3dcompiler_47.dll.larp-saved"
+# Wine's own DLLs carry this in their DOS stub.
+is_wine_builtin() { head -c 128 -- "$1" 2>/dev/null | grep -aqE 'Wine (builtin|placeholder) DLL'; }
+
+NATIVE_D3DCOMPILER=""
+d3dcompiler_bad=""
+if [ -n "${D3DCOMPILER_47:-}" ]; then
+  # A path asked for by name has to be usable: a typo must not fall back silently.
+  if ! is_pe64 "$D3DCOMPILER_47"; then
+    echo "error: D3DCOMPILER_47='$D3DCOMPILER_47' is not a 64-bit Windows PE DLL" >&2
+    exit 1
+  fi
+  NATIVE_D3DCOMPILER="$D3DCOMPILER_47"
+else
+  for d3dcompiler_cand in \
+    "$BIN/d3dcompiler_47.dll" \
+    "$(dirname "$EXE_PATH")/d3dcompiler_47.dll" \
+    "$HERE/deps/d3dcompiler_47.dll"; do
+    [ -f "$d3dcompiler_cand" ] || continue
+    if is_pe64 "$d3dcompiler_cand"; then
+      NATIVE_D3DCOMPILER="$d3dcompiler_cand"
+      break
+    fi
+    # bin/ and the directory of larp.exe are usually the same place: one warning.
+    [ "$d3dcompiler_cand" -ef "$d3dcompiler_bad" ] && continue
+    d3dcompiler_bad="$d3dcompiler_cand"
+    echo "warning: ignoring $d3dcompiler_cand: not a 64-bit Windows PE DLL (a 32-bit/SysWOW64 d3dcompiler_47.dll cannot be used by larp.exe)" >&2
+  done
+fi
+if [ -n "$NATIVE_D3DCOMPILER" ]; then
+  if [ ! -f "$MANAGED_D3DCOMPILER_FILE" ] && [ -f "$PREFIX_D3DCOMPILER" ] && [ ! -L "$PREFIX_D3DCOMPILER" ] \
+      && cmp -s "$NATIVE_D3DCOMPILER" "$PREFIX_D3DCOMPILER"; then
+    : # The prefix already has this very DLL, put there by the user: it stays theirs.
+  else
+    # What the prefix had is set aside, not lost: the user's own native copy, or Wine's
+    # builtin, which Wine does not load once its file is gone from system32.
+    if [ ! -f "$MANAGED_D3DCOMPILER_FILE" ] && [ ! -e "$SAVED_D3DCOMPILER" ] \
+        && [ -f "$PREFIX_D3DCOMPILER" ] && [ ! -L "$PREFIX_D3DCOMPILER" ]; then
+      mv -f "$PREFIX_D3DCOMPILER" "$SAVED_D3DCOMPILER"
+    fi
+    install_if_changed "$NATIVE_D3DCOMPILER" "$PREFIX_D3DCOMPILER" 1
+    : > "$MANAGED_D3DCOMPILER_FILE"
+  fi
+else
+  if [ -f "$MANAGED_D3DCOMPILER_FILE" ]; then
+    # Our copy's source is gone: the prefix gets back what it had.
+    rm -f "$PREFIX_D3DCOMPILER"
+    if [ -f "$SAVED_D3DCOMPILER" ]; then
+      mv -f "$SAVED_D3DCOMPILER" "$PREFIX_D3DCOMPILER"
+    fi
+    rm -f "$MANAGED_D3DCOMPILER_FILE"
+  fi
+  if ! is_pe64 "$PREFIX_D3DCOMPILER" || is_wine_builtin "$PREFIX_D3DCOMPILER"; then
+    echo "warning: no native d3dcompiler_47.dll found, so Wine's builtin HLSL compiler is used and host ray tracing may be disabled (degraded lighting). Put a 64-bit Microsoft d3dcompiler_47.dll in $BIN/ or set D3DCOMPILER_47=/path/to/d3dcompiler_47.dll." >&2
+  fi
+fi
 
 # Seed/repair Proton's 64-bit libvkd3d support DLLs (needed by Wine's builtin d3dcompiler_47 -> wined3d
 # chain on fresh prefixes without a native d3dcompiler_47.dll). Search 64-bit paths before flat lib/.

@@ -59,6 +59,8 @@ Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `
 
 Steam exports its own `WINEDLLOVERRIDES` (for example `dxgi=n`) into a non-Steam shortcut's environment. An inherited `d3d12=b` or `dxgi=b` would put Wine's builtin D3D12 back in charge: no host device (`0x80004002`) and a nearly black picture. `launch-linux.sh` therefore drops inherited entries for `d3d12`, `d3d12core`, `dxgi`, `d3d11`, `d3dcompiler_47`, `mmdevapi` and `winemenubuilder.exe`, and keeps the rest.
 
+Steam also turns on its Fossilize capture layer and points `MESA_SHADER_CACHE_DIR` and `MESA_SHADER_CACHE_MAX_SIZE` at its own shader cache. The launcher always turns the layer off (`DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`). When Steam started it, it also drops those two variables, so the Mesa cache is `cache/mesa` at `32G` as elsewhere; `LARP_KEEP_STEAM_MESA_CACHE=1` keeps Steam's. Started from a terminal, a `MESA_SHADER_CACHE_DIR` or `MESA_SHADER_CACHE_MAX_SIZE` you set is used as it is.
+
 ### Native `d3dcompiler_47.dll` (host ray tracing)
 
 `larp.exe` compiles the five compute passes that set up host ray tracing through `d3dcompiler_47.dll`. Wine's builtin copy is backed by `libvkd3d-shader-1.dll`, whose HLSL frontend is reported to fail on two of them (`Load4` and `InterlockedAdd` on `RWByteAddressBuffer`, error `E5005`); if any pass fails, host ray tracing is turned off and lighting is degraded.

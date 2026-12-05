@@ -25,6 +25,7 @@ Environment variables:
   D3DCOMPILER_ACCEPT_LICENSE=1         Accept the Windows SDK licence and download a native d3dcompiler_47.dll
   D3DCOMPILER_FETCH=0                  Build without d3dcompiler_47.dll when none is found, instead of stopping
   D3DCOMPILER_DIR=/path/to/dir         Directory for d3dcompiler_47.dll (default: ./deps)
+  D3DCOMPILER_47=/path/to/dll          Use this native d3dcompiler_47.dll (the launcher's variable)
   D3DCOMPILER_VERSION=10.0.26100.7705  Microsoft.Windows.SDK.CPP NuGet version to extract; a
                                        different one needs its D3DCOMPILER_SHA256 too
   PROFILE=release|diag                 Build profile (default: release)
@@ -376,8 +377,18 @@ fetch_d3dcompiler() {
   D3DCOMPILER_DLL="$dest"
 }
 
-# Settled before the SDK and DXC downloads, so a missing DLL stops the build early.
-fetch_d3dcompiler || true
+# Settled before the SDK and DXC downloads, so a missing DLL stops the build early. A DLL the
+# launcher is told to use (D3DCOMPILER_47, which `launch-linux.sh --rebuild` passes on) settles
+# it here as it does there. Its path is made absolute: the deploy step runs from $HERE.
+if [ -n "${D3DCOMPILER_47:-}" ]; then
+  if ! is_pe64 "$D3DCOMPILER_47"; then
+    echo "error: D3DCOMPILER_47='$D3DCOMPILER_47' is not a 64-bit Windows PE DLL" >&2
+    exit 1
+  fi
+  D3DCOMPILER_DLL="$(cd "$(dirname "$D3DCOMPILER_47")" && pwd)/$(basename "$D3DCOMPILER_47")"
+else
+  fetch_d3dcompiler || true
+fi
 if [ -n "$D3DCOMPILER_DLL" ]; then
   echo "Using native d3dcompiler_47: $D3DCOMPILER_DLL" >&2
 elif [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
@@ -387,14 +398,15 @@ elif [ "${D3DCOMPILER_ACCEPT_LICENSE:-}" = "1" ]; then
   exit 1
 else
   cat >&2 <<EOF
-error: no native 64-bit d3dcompiler_47.dll in $D3DCOMPILER_DIR or $HERE/bin.
+error: no native 64-bit d3dcompiler_47.dll in $D3DCOMPILER_DIR, $HERE/bin${DEPLOY_DIR:+, or $DEPLOY_DIR}.
 Under Wine, larp.exe needs one for host ray tracing; without it, lighting is degraded.
 build.sh can download it from Microsoft's Microsoft.Windows.SDK.CPP package. That requires
 accepting the Windows SDK License Terms:
   https://aka.ms/WinSDKLicenseURL
 To accept them and download, run again with D3DCOMPILER_ACCEPT_LICENSE=1.
 To build without it, run again with D3DCOMPILER_FETCH=0.
-Or copy your own 64-bit d3dcompiler_47.dll into $HERE/bin (see README-LINUX.md).
+Or copy your own 64-bit d3dcompiler_47.dll into $HERE/bin, or name it with
+D3DCOMPILER_47=/path/to/d3dcompiler_47.dll (see README-LINUX.md).
 EOF
   exit 1
 fi

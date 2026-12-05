@@ -34,7 +34,8 @@ Requirements:
   only: the HDR present pass has no precompiled form, so a build without `dxc` has no
   HDR output (it says so, at build time and in the F10 menu).
 - A native x64 `d3dcompiler_47.dll` for host ray tracing under Wine, in `bin/`, `./deps/`,
-  or the `--deploy` directory. If none is found, `build.sh` stops and asks you to choose:
+  or the `--deploy` directory, or named with `D3DCOMPILER_47=/path/to/dll` as for the launcher.
+  If none is found, `build.sh` stops and asks you to choose:
   `D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh` extracts it from the official
   `Microsoft.Windows.SDK.CPP` NuGet package into `./deps/d3dcompiler_47.dll`
   (`D3DCOMPILER_DIR=/path/to/dir` changes the destination), and `D3DCOMPILER_FETCH=0 ./build.sh`

@@ -251,8 +251,7 @@ impl Spans {
             from = a;
             to = to.max(b);
         }
-        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
-        for a in inside {
+        while let Some((&a, _)) = self.0.range(from..=to).next() {
             if let Some(b) = self.0.remove(&a) {
                 to = to.max(b);
             }
@@ -269,6 +268,37 @@ impl Spans {
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
 fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    if copies.is_empty() {
+        return Vec::new();
+    }
+    if copies.len() == 1 {
+        return vec![vec![0]];
+    }
+    // Fast path: all copies target one destination buffer (the common case for heapfeed).
+    let first_to = copies[0].0;
+    if copies.iter().all(|c| c.0 == first_to) {
+        let mut later = Spans::default();
+        let mut kept = vec![false; copies.len()];
+        for (i, &(_, at, len)) in copies.iter().enumerate().rev() {
+            if !later.covers(at, at + len) {
+                kept[i] = true;
+                later.add(at, at + len);
+            }
+        }
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        let mut run = Spans::default();
+        for (i, &(_, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
+            if runs.is_empty() || run.meets(at, at + len) {
+                runs.push(Vec::new());
+                run = Spans::default();
+            }
+            run.add(at, at + len);
+            if let Some(last) = runs.last_mut() {
+                last.push(i);
+            }
+        }
+        return runs;
+    }
     let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
     let mut kept = vec![false; copies.len()];
     for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
@@ -307,6 +337,14 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    if crate::submitzones::profile_on() {
+        tracing::info!(
+            "copy_queue/frame: heap {:.1} ({:.2}MB) obj {:.1} ({:.2}MB) taken {:.1} ({:.2}MB) pieces {:.1} ({:.2}MB) | {:.1} lists, {:.1} signals, {:.1} waits ({:.1} unreached)",
+            h.0, h.1, o.0, o.1, t.0, t.1, w.0, w.1,
+            n(c[COPY_LIST_COUNT]), n(c[COPY_SIGNAL_COUNT]),
+            n(waits[0]), n(waits[1]),
+        );
+    }
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
@@ -6019,6 +6057,49 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
+    /// Sends readback-only small buffer objects on the graphics queue (the
+    /// copy-queue small objects are merged with heapfeed in `Host::submit`).
+    fn small_send_graphics(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
+        if owned.is_empty() {
+            return;
+        }
+        self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list to send readback objects' bytes up"));
+        };
+        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        // SAFETY: the list's last submission finished; live buffers (held
+        // with the list until this one has).
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                for send in &owned {
+                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                }
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+        for send in owned {
+            if send.own_buffer() {
+                retire(send.upload);
+            }
+            held.push(send.copy);
+        }
+        keep_small(number, (lease, list), held);
+    }
+
+    #[allow(dead_code)]
     fn small_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
@@ -6138,7 +6219,15 @@ impl Host {
             return;
         }
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        for run in copy_runs(&places) {
+        for mut run in copy_runs(&places) {
+            // Entries inside one run are pairwise disjoint in destination bytes, so
+            // sorting by (to, from, at) lets us coalesce adjacent CopyBufferRegion calls.
+            if run.len() > 1 {
+                run.sort_unstable_by_key(|&i| {
+                    let c = &copies[i];
+                    (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
+                });
+            }
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -6146,8 +6235,30 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    for copy in run.iter().map(|&i| &copies[i]) {
-                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
+                    let mut iter = run.iter().map(|&i| &copies[i]);
+                    if let Some(first) = iter.next() {
+                        let mut cur_to = &first.to;
+                        let mut cur_from = &first.from;
+                        let mut cur_at = first.at;
+                        let mut cur_offset = first.offset;
+                        let mut cur_len = first.len;
+                        for copy in iter {
+                            if copy.to.as_raw() == cur_to.as_raw()
+                                && copy.from.as_raw() == cur_from.as_raw()
+                                && copy.at == cur_at + cur_len
+                                && copy.offset == cur_offset + cur_len
+                            {
+                                cur_len += copy.len;
+                            } else {
+                                list.CopyBufferRegion(cur_to, cur_at, cur_from, cur_offset, cur_len);
+                                cur_to = &copy.to;
+                                cur_from = &copy.from;
+                                cur_at = copy.at;
+                                cur_offset = copy.offset;
+                                cur_len = copy.len;
+                            }
+                        }
+                        list.CopyBufferRegion(cur_to, cur_at, cur_from, cur_offset, cur_len);
                     }
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8781,21 +8892,54 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
-        // Taken buffers' and buffer objects' bytes
-        // (`crate::shadow::owned_sends`): up ahead of everything.
+        // Taken buffers', buffer objects', and fed graphics-heap copies merged
+        // into one copy_send batch to reduce copy_queue ExecuteCommandLists calls.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::shadow::owned_sends_waiting() {
-            self.small_send(this_submission);
+        let (owned_gfx, small_up) = if crate::shadow::owned_sends_waiting() {
+            crate::shadow::owned_sends(this_submission)
+                .into_iter()
+                .partition::<Vec<_>, _>(|send| send.copy.readback().is_some())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        crate::submitzones::to(crate::submitzones::Place::HeapFeed);
+        let (heap_copies, heap_retire) = if crate::heapfeed::queued() {
+            crate::heapfeed::take_copies(this_submission)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        crate::submitzones::to(crate::submitzones::Place::CopyFlush);
+        if !small_up.is_empty() || !heap_copies.is_empty() {
+            let mut merged = Vec::with_capacity(small_up.len() + heap_copies.len());
+            for send in &small_up {
+                merged.push(CopyUp {
+                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    to: send.copy.buffer.clone(),
+                    from: send.upload.clone(),
+                    offset: send.offset,
+                    at: 0,
+                    len: send.len,
+                });
+            }
+            merged.extend(heap_copies);
+            self.copy_send(this_submission, &merged);
+            for send in small_up {
+                if send.own_buffer() {
+                    retire(send.upload);
+                }
+                retire(send.copy);
+            }
+            for buf in heap_retire {
+                retire(buf);
+            }
         }
-        // The fed heap's copies (`crate::heapfeed`), whichever threads
-        // queued them: to the copy queue, and this submission's lists behind
-        // them where they are sent ([`Host::behind_copies`]).
-        if crate::heapfeed::queued() {
-            crate::heapfeed::send(self, this_submission);
+        if !owned_gfx.is_empty() {
+            self.small_send_graphics(this_submission, owned_gfx);
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        crate::submitzones::to(crate::submitzones::Place::Sparse);
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
@@ -11949,6 +12093,7 @@ impl Meter {
         }
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
+        crate::submitzones::tick(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
@@ -12219,6 +12364,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::submitzones::report();
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

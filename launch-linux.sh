@@ -1019,6 +1019,7 @@ USER_DSP_PHONE="${DSP_PHONE:-${LARP_DSP_PHONE:-}}"
 USER_DSP_LOG="${DSP_LOG:-${LARP_DSP_LOG:-}}"
 
 for k in $(env | grep -o '^LARP_[A-Z0-9_]*' || true); do unset "$k"; done
+[ "${PROFILE_SUBMIT:-0}" = 1 ] && export LARP_PROFILE_SUBMIT=1
 export LARP_CACHE_DIR="$(win_path "$HERE/cache")"
 export LARP_DATA_DIR="$(win_path "$HERE/data")"
 if [ -d "$BIN/dlss" ]; then export LARP_DLSS_PATH="$(win_path "$BIN/dlss")"; fi

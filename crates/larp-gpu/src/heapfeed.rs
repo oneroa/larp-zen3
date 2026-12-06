@@ -1606,6 +1606,44 @@ pub(crate) fn queued() -> bool {
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
+/// Takes all queued graphics-heap copies and any standalone upload buffers to
+/// retire after the combined copy-queue submission.
+pub(crate) fn take_copies(number: u64) -> (Vec<CopyUp>, Vec<ID3D12Resource>) {
+    let (queued, buffer) = {
+        let mut feed = feed();
+        QUEUED.store(false, Ordering::Release);
+        let queued = std::mem::take(&mut feed.queued);
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+        let Some(heap) = &feed.heap else { return (Vec::new(), Vec::new()) };
+        (queued, heap.shadow.buffer.clone())
+    };
+    if queued.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    let mut copies = Vec::with_capacity(queued.len());
+    let mut retire_bufs = Vec::new();
+    for q in queued {
+        copies.push(CopyUp {
+            class: CopyClass::Heap,
+            to: buffer.clone(),
+            from: q.buffer.clone(),
+            offset: q.offset,
+            at: q.at,
+            len: q.len,
+        });
+        if q.arena.is_none() {
+            retire_bufs.push(q.buffer);
+        }
+    }
+    (copies, retire_bufs)
+}
+
+#[allow(dead_code)]
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();

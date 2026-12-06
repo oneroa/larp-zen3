@@ -12,10 +12,14 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
+#[repr(usize)]
 #[derive(Clone, Copy)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
@@ -42,6 +46,9 @@ pub(crate) enum Place {
     PiecesSend,
     TextureSend,
     SmallSend,
+    HeapFeed,
+    CopyFlush,
+    Sparse,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
@@ -84,9 +91,63 @@ pub(crate) enum Kind {
     Host,
 }
 
+const PLACES: usize = 29;
+const PLACE_NAMES: [&str; PLACES] = [
+    "Lock", "Plan", "Blocked", "Sweep", "Begin", "AskOnce", "Steps", "Preludes", "Flush",
+    "Snapshots", "PiecesSend", "TextureSend", "SmallSend", "HeapFeed", "CopyFlush", "Sparse",
+    "CardBefore", "Execute", "After", "Sync", "Queue", "Join", "Most", "Land", "Release",
+    "Present", "Signal", "Wait", "FrameWait",
+];
+static PLACE_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+static PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn profile_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PROFILE_SUBMIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+pub(crate) fn tick(frames: u32) {
+    if profile_on() {
+        PROF_FRAMES.fetch_add(u64::from(frames), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn report() {
+    if !profile_on() {
+        return;
+    }
+    let frames = PROF_FRAMES.swap(0, Ordering::Relaxed) as f64;
+    if frames <= 0.0 {
+        return;
+    }
+    let mut items: Vec<(&str, f64)> = (0..PLACES)
+        .filter_map(|i| {
+            let us = PLACE_US[i].swap(0, Ordering::Relaxed);
+            let ms = us as f64 / 1000.0 / frames;
+            (ms >= 0.05).then_some((PLACE_NAMES[i], ms))
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    items.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let summary: Vec<String> = items.into_iter().take(12).map(|(n, ms)| format!("{n}={ms:.2}")).collect();
+    tracing::info!("submit profile (ms/frame): {}", summary.join(" "));
+}
+
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    static PROF_STAGE: Cell<Option<(Place, Instant)>> = const { Cell::new(None) };
+}
+
+fn prof_finish_cur() {
+    if let Some((p, t)) = PROF_STAGE.with(|s| s.take()) {
+        let idx = p as usize;
+        if idx < PLACES {
+            PLACE_US[idx].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 fn of(place: Place) -> Zone {
@@ -108,6 +169,9 @@ fn of(place: Place) -> Zone {
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::HeapFeed => at!("submit: heapfeed"),
+        Place::CopyFlush => at!("submit: copy_flush"),
+        Place::Sparse => at!("submit: sparse"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
@@ -129,30 +193,68 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    prof_place: Option<(Place, Instant)>,
+    prof_outer: Option<Place>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let (prof_place, prof_outer) = if profile_on() {
+        let outer = PROF_STAGE.with(|s| s.take()).map(|(p, t)| {
+            let idx = p as usize;
+            if idx < PLACES {
+                PLACE_US[idx].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            p
+        });
+        (Some((place, Instant::now())), outer)
+    } else {
+        (None, None)
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, prof_place, prof_outer };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, prof_place, prof_outer }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let prof_outer = if profile_on() {
+        let outer = PROF_STAGE.with(|s| s.replace(Some((Place::Lock, Instant::now())))).map(|(p, t)| {
+            let idx = p as usize;
+            if idx < PLACES {
+                PLACE_US[idx].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            p
+        });
+        outer
+    } else {
+        None
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, prof_place: None, prof_outer };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, prof_place: None, prof_outer }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if profile_on() {
+            prof_finish_cur();
+            if let Some((p, t)) = self.prof_place.take() {
+                let idx = p as usize;
+                if idx < PLACES {
+                    PLACE_US[idx].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            }
+            if let Some(outer) = self.prof_outer.take() {
+                PROF_STAGE.with(|s| s.set(Some((outer, Instant::now()))));
+            }
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +269,10 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if profile_on() {
+        prof_finish_cur();
+        PROF_STAGE.with(|s| s.set(Some((place, Instant::now()))));
+    }
     if !larp_tracy::ON {
         return;
     }

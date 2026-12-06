@@ -1389,7 +1389,10 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    let prof = crate::submitzones::profile_on();
+    let t0 = prof.then(Instant::now);
     let mut presenting = held(&PRESENTING);
+    let t1 = prof.then(Instant::now);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, back), target);
     if each == 0 {
@@ -1402,6 +1405,7 @@ pub(crate) fn present(
     }
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
+    let t2 = prof.then(Instant::now);
     p.window = (window, back);
     if crate::hdr::active() && p.spaces.first() != spaces.first() {
         // Nothing is generated between pictures of two encodings (the
@@ -1492,6 +1496,7 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let t3 = prof.then(Instant::now);
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1627,9 +1632,10 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    // Queue the first generated frame immediately for the pacer thread so the
+    // title's present thread does not block on CopyResource + swap_chain.Present.
+    let t4 = prof.then(Instant::now);
+    p.waiting.push_back((now, Shown::Generated(0)));
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -1637,6 +1643,12 @@ pub(crate) fn present(
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
+    if let (Some(a), Some(b), Some(c), Some(d), Some(e)) = (t0, t1, t2, t3, t4) {
+        FG_PROF[0].fetch_add(b.saturating_duration_since(a).as_micros() as u64, Relaxed);
+        FG_PROF[1].fetch_add(c.saturating_duration_since(b).as_micros() as u64, Relaxed);
+        FG_PROF[2].fetch_add(e.saturating_duration_since(d).as_micros() as u64, Relaxed);
+        FG_PROF[3].fetch_add(e.saturating_duration_since(a).as_micros() as u64, Relaxed);
+    }
     true
 }
 
@@ -1658,6 +1670,25 @@ pub(crate) fn before_resize() {
 pub(crate) fn held_still<R>(f: impl FnOnce() -> R) -> R {
     let _presenting = held(&PRESENTING);
     f()
+}
+
+/// Profile timings for `dlssfg::present` when `LARP_PROFILE_SUBMIT=1`:
+/// [lock_us, catchup_us, gen_us, total_us].
+static FG_PROF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn report_profile(frames: f64) {
+    if !crate::submitzones::profile_on() || frames <= 0.0 {
+        return;
+    }
+    let lock_ms = FG_PROF[0].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let catchup_ms = FG_PROF[1].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let gen_ms = FG_PROF[2].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let total_ms = FG_PROF[3].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    if total_ms >= 0.05 {
+        tracing::info!(
+            "fg_present/frame (ms): total={total_ms:.2} lock={lock_ms:.2} catchup={catchup_ms:.2} gen={gen_ms:.2}"
+        );
+    }
 }
 
 /// The thread that shows the pictures that wait, each at its time.

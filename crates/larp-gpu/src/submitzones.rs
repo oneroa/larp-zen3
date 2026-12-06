@@ -134,6 +134,7 @@ pub(crate) fn report() {
     let summary: Vec<String> = items.into_iter().take(12).map(|(n, ms)| format!("{n}={ms:.2}")).collect();
     tracing::info!("submit profile (ms/frame): {}", summary.join(" "));
     crate::scatter_copy::report(frames);
+    crate::dlssfg::report_profile(frames);
 }
 
 thread_local! {

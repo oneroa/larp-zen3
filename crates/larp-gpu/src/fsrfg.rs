@@ -272,11 +272,11 @@ impl Context {
             max_render: render,
             format: ffx::surface_format(format),
         };
-        let force_v3 = std::env::var("LARP_FSR_FG_VER").is_ok_and(|v| v.trim() == "3");
+        let want_v4 = std::env::var("LARP_FSR_FG_VER").is_ok_and(|v| v.trim() == "4");
         let mut handle: ffx::Context = std::ptr::null_mut();
         // SAFETY: a chain of descriptions that live until the call returns;
         // no allocation callbacks.
-        let mut result = if force_v3 {
+        let mut result = if !want_v4 {
             u32::MAX
         } else {
             unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) }

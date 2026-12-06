@@ -6213,6 +6213,49 @@ impl Host {
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
+    /// Dispatches scattered graphics-heap copies on the graphics queue via
+    /// `crate::scatter_copy` (1 Dispatch per `(to, from)` group instead of
+    /// thousands of `CopyBufferRegion` calls).
+    fn scatter_send(&self, number: u64, copies: &[CopyUp]) -> bool {
+        if copies.len() < 16 {
+            return false;
+        }
+        let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
+        let mut runs = copy_runs(&places);
+        for run in &mut runs {
+            if run.len() > 1 {
+                run.sort_unstable_by_key(|&i| {
+                    let c = &copies[i];
+                    (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
+                });
+            }
+        }
+        let Some((lease, list)) = self.small_list() else {
+            return false;
+        };
+        if !crate::scatter_copy::record_runs(&self.device, &list, copies, &runs) {
+            // Close/recycle cleanly without executing if scatter_copy declined.
+            let _ = unsafe { list.Close() };
+            keep_small(number, (lease, list), Vec::new());
+            return false;
+        }
+        // SAFETY: open graphics list with recorded scatter-copy dispatches.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                list.Close()?;
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("scatter_copy could not be sent on the graphics queue ({e})"));
+        }
+        self.sends_made.store(true, Ordering::Relaxed);
+        self.card_sent(crate::queues::GRAPHICS);
+        keep_small(number, (lease, list), Vec::new());
+        true
+    }
+
     pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
@@ -8921,8 +8964,29 @@ impl Host {
                     len: send.len,
                 });
             }
-            merged.extend(heap_copies);
-            self.copy_send(this_submission, &merged);
+            // Route large batches of 4-byte-aligned graphics-heap copies through
+            // GPU compute scatter-copy (1 Dispatch instead of thousands of CopyBufferRegion).
+            let mut heap_fallback = Vec::new();
+            if crate::scatter_copy::enabled() && heap_copies.len() >= 16 {
+                let mut scatter = Vec::with_capacity(heap_copies.len());
+                for c in heap_copies {
+                    if crate::scatter_copy::eligible(&c) {
+                        scatter.push(c);
+                    } else {
+                        heap_fallback.push(c);
+                    }
+                }
+                if !self.scatter_send(this_submission, &scatter) {
+                    crate::scatter_copy::note_fallback(scatter.len() as u64);
+                    heap_fallback.extend(scatter);
+                }
+            } else {
+                heap_fallback = heap_copies;
+            }
+            merged.extend(heap_fallback);
+            if !merged.is_empty() {
+                self.copy_send(this_submission, &merged);
+            }
             for send in small_up {
                 if send.own_buffer() {
                     retire(send.upload);
@@ -12365,6 +12429,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::submitzones::report();
+            crate::scatter_copy::report(frames);
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

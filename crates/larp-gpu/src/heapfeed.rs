@@ -499,7 +499,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let prof = crate::submitzones::profile_on();
+        let held = prof.then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -542,7 +543,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1608,6 +1611,62 @@ pub(crate) fn queued() -> bool {
 /// its lists are sent (`Host::behind_copies`).
 /// Takes all queued graphics-heap copies and any standalone upload buffers to
 /// retire after the combined copy-queue submission.
+/// A single queued graphics-heap copy without cloning the shared destination
+/// resource (`HeapBatch::to`).
+pub(crate) struct HeapCopy {
+    pub(crate) from: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+}
+
+/// All queued graphics-heap copies for one submission, sharing one `to` handle.
+pub(crate) struct HeapBatch {
+    pub(crate) to: ID3D12Resource,
+    pub(crate) copies: Vec<HeapCopy>,
+    pub(crate) retire: Vec<ID3D12Resource>,
+}
+
+/// Takes all queued graphics-heap copies without per-copy `to`/`from` COM
+/// `AddRef`/`Release` churn.
+pub(crate) fn take_batch(number: u64) -> Option<HeapBatch> {
+    let (queued, buffer) = {
+        let mut feed = feed();
+        QUEUED.store(false, Ordering::Release);
+        let queued = std::mem::take(&mut feed.queued);
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+        let Some(heap) = &feed.heap else { return None };
+        (queued, heap.shadow.buffer.clone())
+    };
+    if queued.is_empty() {
+        return None;
+    }
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    let mut copies = Vec::with_capacity(queued.len());
+    let mut retire = Vec::new();
+    for q in queued {
+        if q.arena.is_none() {
+            retire.push(q.buffer.clone());
+        }
+        copies.push(HeapCopy {
+            from: q.buffer,
+            offset: q.offset,
+            at: q.at,
+            len: q.len,
+        });
+    }
+    Some(HeapBatch { to: buffer, copies, retire })
+}
+
+pub(crate) fn take_held_us() -> u64 {
+    COUNTS[HELD_US].swap(0, Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
 pub(crate) fn take_copies(number: u64) -> (Vec<CopyUp>, Vec<ID3D12Resource>) {
     let (queued, buffer) = {
         let mut feed = feed();

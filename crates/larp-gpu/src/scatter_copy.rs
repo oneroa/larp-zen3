@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
-use crate::host::CopyUp;
+use crate::heapfeed::HeapCopy;
 
 /// 16 MiB descriptor ring = 1,048,576 `CopyDesc` entries (~80+ frames of headroom).
 const RING_BYTES: usize = 16 * 1024 * 1024;
@@ -74,7 +74,9 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: OnceLock<Option<Mutex<State>>> = OnceLock::new();
-static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [copies, descs, dispatches, fallback_copies]
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+// [0: copies, 1: descs, 2: dispatches, 3: fallback_copies, 4: overlapped,
+//  5: sort_us, 6: rec_us, 7: exec_us, 8: copysend_us, 9: drop_us]
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -165,11 +167,11 @@ fn state(device: &ID3D12Device) -> Option<&'static Mutex<State>> {
     STATE.get_or_init(|| init(device)).as_ref()
 }
 
-/// Checks whether a copy is eligible for the 4-byte-aligned compute scatter-copy.
+/// Checks whether a graphics-heap copy is eligible for the 4-byte-aligned
+/// compute scatter-copy.
 #[inline]
-pub(crate) fn eligible(c: &CopyUp) -> bool {
-    matches!(c.class, crate::host::CopyClass::Heap)
-        && c.len > 0
+pub(crate) fn eligible_heap(c: &HeapCopy) -> bool {
+    c.len > 0
         && c.len <= (1 << 20)
         && (c.at & 3) == 0
         && (c.offset & 3) == 0
@@ -179,13 +181,13 @@ pub(crate) fn eligible(c: &CopyUp) -> bool {
 }
 
 /// Records compute scatter-copy dispatches for `runs` of eligible heap copies
-/// onto `list` (which must be open on the graphics queue). Returns `true` if
-/// any dispatches were recorded; returns `false` if the pass is unavailable or
-/// the batch is too small (caller falls back to `CopyBufferRegion`).
-pub(crate) fn record_runs(
+/// targeting the single graphics-heap buffer `to` onto `list` (which must be
+/// open on the graphics queue).
+pub(crate) fn record_heap_runs(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
-    copies: &[CopyUp],
+    to: &ID3D12Resource,
+    copies: &[HeapCopy],
     runs: &[Vec<usize>],
 ) -> bool {
     if !enabled() {
@@ -206,6 +208,7 @@ pub(crate) fn record_runs(
 
     // SAFETY: live PSO, root signature, mapped ring, and open graphics command list.
     unsafe {
+        let to_va = to.GetGPUVirtualAddress();
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             ..Default::default()
@@ -213,6 +216,7 @@ pub(crate) fn record_runs(
         list.SetComputeRootSignature(&st.root);
         list.SetPipelineState(&st.pso);
         list.SetComputeRootShaderResourceView(2, st.ring_va);
+        list.SetComputeRootUnorderedAccessView(3, to_va);
 
         for (run_idx, run) in runs.iter().enumerate() {
             if run.is_empty() {
@@ -225,16 +229,14 @@ pub(crate) fn record_runs(
                     ..Default::default()
                 }]);
             }
-            // Group by (to, from) — run is already sorted by (to, from, at).
+            // Group by `from` — run is already sorted by `(from, at)`.
             let mut i = 0;
             while i < run.len() {
                 let first = &copies[run[i]];
-                let to_raw = first.to.as_raw();
                 let from_raw = first.from.as_raw();
                 let mut j = i + 1;
                 while j < run.len() {
-                    let c = &copies[run[j]];
-                    if c.to.as_raw() != to_raw || c.from.as_raw() != from_raw {
+                    if copies[run[j]].from.as_raw() != from_raw {
                         break;
                     }
                     j += 1;
@@ -242,7 +244,6 @@ pub(crate) fn record_runs(
                 let group = &run[i..j];
                 let max_count = group.len();
                 if max_count > RING_ENTRIES {
-                    // Extremely unlikely (>1M copies in one submission); fall back.
                     return false;
                 }
                 if st.cursor + max_count > RING_ENTRIES {
@@ -284,8 +285,6 @@ pub(crate) fn record_runs(
                 st.cursor += written;
 
                 list.SetComputeRootShaderResourceView(1, first.from.GetGPUVirtualAddress());
-                list.SetComputeRootUnorderedAccessView(3, first.to.GetGPUVirtualAddress());
-                // Chunk in case written > 65535 (D3D12 dispatch limit).
                 let mut done = 0usize;
                 while done < written {
                     let chunk = (written - done).min(65535);
@@ -313,6 +312,22 @@ pub(crate) fn record_runs(
     dispatches > 0
 }
 
+pub(crate) fn note_fallback(n: u64) {
+    STATS[3].fetch_add(n, Ordering::Relaxed);
+}
+
+pub(crate) fn note_overlapped(n: u64) {
+    STATS[4].fetch_add(n, Ordering::Relaxed);
+}
+
+pub(crate) fn note_timings(sort_us: u64, rec_us: u64, exec_us: u64, copysend_us: u64, drop_us: u64) {
+    STATS[5].fetch_add(sort_us, Ordering::Relaxed);
+    STATS[6].fetch_add(rec_us, Ordering::Relaxed);
+    STATS[7].fetch_add(exec_us, Ordering::Relaxed);
+    STATS[8].fetch_add(copysend_us, Ordering::Relaxed);
+    STATS[9].fetch_add(drop_us, Ordering::Relaxed);
+}
+
 pub(crate) fn report(frames: f64) {
     if !crate::submitzones::profile_on() || frames <= 0.0 {
         return;
@@ -321,17 +336,27 @@ pub(crate) fn report(frames: f64) {
     let ds = STATS[1].swap(0, Ordering::Relaxed);
     let d = STATS[2].swap(0, Ordering::Relaxed);
     let f = STATS[3].swap(0, Ordering::Relaxed);
+    let ov = STATS[4].swap(0, Ordering::Relaxed);
+    let sort_ms = STATS[5].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let rec_ms = STATS[6].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let exec_ms = STATS[7].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let cs_ms = STATS[8].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let drop_ms = STATS[9].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let hf_ms = crate::heapfeed::take_held_us() as f64 / 1000.0 / frames;
     if c > 0 || d > 0 {
         tracing::info!(
-            "scatter_copy/frame: {:.1} copies -> {:.1} descs in {:.1} dispatches (fallback {:.1})",
+            "scatter_copy/frame: {:.1} copies -> {:.1} descs in {:.1} dispatches (ov {:.1}, fb {:.1}) | ms: sort={:.2} rec={:.2} exec={:.2} copysend={:.2} drop={:.2} | heapfeed_lock={:.2}",
             c as f64 / frames,
             ds as f64 / frames,
             d as f64 / frames,
+            ov as f64 / frames,
             f as f64 / frames,
+            sort_ms,
+            rec_ms,
+            exec_ms,
+            cs_ms,
+            drop_ms,
+            hf_ms,
         );
     }
-}
-
-pub(crate) fn note_fallback(n: u64) {
-    STATS[3].fetch_add(n, Ordering::Relaxed);
 }

@@ -385,6 +385,92 @@ fn copy_runs_sorted(copies: &[CopyUp]) -> Vec<Vec<usize>> {
     runs
 }
 
+/// O(N log N) disjoint-vs-overlapping partition for single-destination
+/// `HeapCopy` batches (`scatter_send_heap`): copies whose `[at, at+len)`
+/// intersects no other copy go directly into `run[0]` without touching
+/// `BTreeMap`; only the tiny subset of actually-overlapping copies runs
+/// through [`copy_runs`] in original order. Each output run is sorted by
+/// `(from, at)`.
+fn heap_runs_sorted(copies: &[crate::heapfeed::HeapCopy]) -> Vec<Vec<usize>> {
+    let n = copies.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![vec![0]];
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by_key(|&i| copies[i].at);
+    let mut over = vec![false; n];
+    let mut over_count = 0usize;
+    let mut multi_from = false;
+    let first = &copies[order[0]];
+    let first_from = first.from.as_raw() as usize;
+    let mut max_end = first.at + first.len;
+    let mut max_k = 0usize;
+    for k in 1..n {
+        let c = &copies[order[k]];
+        if c.from.as_raw() as usize != first_from {
+            multi_from = true;
+        }
+        if c.at < max_end {
+            if !over[k] {
+                over[k] = true;
+                over_count += 1;
+            }
+            if !over[max_k] {
+                over[max_k] = true;
+                over_count += 1;
+            }
+        }
+        let end = c.at + c.len;
+        if end > max_end {
+            max_end = end;
+            max_k = k;
+        }
+    }
+    if over_count == 0 {
+        if multi_from {
+            order.sort_unstable_by_key(|&i| {
+                let c = &copies[i];
+                (c.from.as_raw() as usize, c.at)
+            });
+        }
+        return vec![order];
+    }
+    crate::scatter_copy::note_overlapped(over_count as u64);
+    let mut disjoint = Vec::with_capacity(n - over_count);
+    let mut overlapped = Vec::with_capacity(over_count);
+    for (k, &idx) in order.iter().enumerate() {
+        if over[k] {
+            overlapped.push(idx);
+        } else {
+            disjoint.push(idx);
+        }
+    }
+    // Preserve exact original submission order for overlapping copies.
+    overlapped.sort_unstable();
+    let places: Vec<(usize, u64, u64)> = overlapped.iter().map(|&i| (0, copies[i].at, copies[i].len)).collect();
+    let mut runs: Vec<Vec<usize>> = copy_runs(&places)
+        .into_iter()
+        .map(|r| r.into_iter().map(|j| overlapped[j]).collect())
+        .collect();
+    if let Some(first_run) = runs.first_mut() {
+        first_run.extend(disjoint);
+    } else if !disjoint.is_empty() {
+        runs.push(disjoint);
+    }
+    for run in &mut runs {
+        if run.len() > 1 {
+            run.sort_unstable_by_key(|&i| {
+                let c = &copies[i];
+                (c.from.as_raw() as usize, c.at)
+            });
+        }
+    }
+    runs
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
@@ -6276,22 +6362,31 @@ impl Host {
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
     /// Dispatches scattered graphics-heap copies on the graphics queue via
-    /// `crate::scatter_copy` (1 Dispatch per `(to, from)` group instead of
+    /// `crate::scatter_copy` (1 Dispatch per `from` group instead of
     /// thousands of `CopyBufferRegion` calls).
-    fn scatter_send(&self, number: u64, copies: &[CopyUp]) -> bool {
+    fn scatter_send_heap(
+        &self,
+        number: u64,
+        to: &ID3D12Resource,
+        copies: &[crate::heapfeed::HeapCopy],
+        prof: bool,
+    ) -> (bool, u64, u64, u64) {
         if copies.len() < 16 {
-            return false;
+            return (false, 0, 0, 0);
         }
-        let runs = copy_runs_sorted(copies);
+        let t0 = prof.then(std::time::Instant::now);
+        let runs = heap_runs_sorted(copies);
+        let t1 = prof.then(std::time::Instant::now);
         let Some((lease, list)) = self.small_list() else {
-            return false;
+            return (false, 0, 0, 0);
         };
-        if !crate::scatter_copy::record_runs(&self.device, &list, copies, &runs) {
+        if !crate::scatter_copy::record_heap_runs(&self.device, &list, to, copies, &runs) {
             // Close/recycle cleanly without executing if scatter_copy declined.
             let _ = unsafe { list.Close() };
             keep_small(number, (lease, list), Vec::new());
-            return false;
+            return (false, 0, 0, 0);
         }
+        let t2 = prof.then(std::time::Instant::now);
         // SAFETY: open graphics list with recorded scatter-copy dispatches.
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -6300,13 +6395,22 @@ impl Host {
                 Ok(())
             })
         };
+        let t3 = prof.then(std::time::Instant::now);
         if let Err(e) = sent {
             fail(format_args!("scatter_copy could not be sent on the graphics queue ({e})"));
         }
         self.sends_made.store(true, Ordering::Relaxed);
         self.card_sent(crate::queues::GRAPHICS);
         keep_small(number, (lease, list), Vec::new());
-        true
+        let (sort_us, rec_us, exec_us) = match (t0, t1, t2, t3) {
+            (Some(a), Some(b), Some(c), Some(d)) => (
+                b.saturating_duration_since(a).as_micros() as u64,
+                c.saturating_duration_since(b).as_micros() as u64,
+                d.saturating_duration_since(c).as_micros() as u64,
+            ),
+            _ => (0, 0, 0),
+        };
+        (true, sort_us, rec_us, exec_us)
     }
 
     pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
@@ -8992,13 +9096,18 @@ impl Host {
             (Vec::new(), Vec::new())
         };
         crate::submitzones::to(crate::submitzones::Place::HeapFeed);
-        let (heap_copies, heap_retire) = if crate::heapfeed::queued() {
-            crate::heapfeed::take_copies(this_submission)
+        let heap_batch = if crate::heapfeed::queued() {
+            crate::heapfeed::take_batch(this_submission)
         } else {
-            (Vec::new(), Vec::new())
+            None
         };
         crate::submitzones::to(crate::submitzones::Place::CopyFlush);
-        if !small_up.is_empty() || !heap_copies.is_empty() {
+        if !small_up.is_empty() || heap_batch.is_some() {
+            let prof = crate::submitzones::profile_on();
+            let mut sort_us = 0u64;
+            let mut rec_us = 0u64;
+            let mut exec_us = 0u64;
+            let mut cs_us = 0u64;
             let mut merged = Vec::with_capacity(small_up.len());
             for send in &small_up {
                 merged.push(CopyUp {
@@ -9010,29 +9119,70 @@ impl Host {
                     len: send.len,
                 });
             }
-            // Route large batches of 4-byte-aligned graphics-heap copies through
-            // GPU compute scatter-copy (1 Dispatch instead of thousands of CopyBufferRegion).
-            let mut heap_fallback = Vec::new();
-            if crate::scatter_copy::enabled() && heap_copies.len() >= 16 {
-                let mut scatter = Vec::with_capacity(heap_copies.len());
-                for c in heap_copies {
-                    if crate::scatter_copy::eligible(&c) {
-                        scatter.push(c);
+            let mut heap_retire = Vec::new();
+            let mut scatter_hold: Option<(ID3D12Resource, Vec<crate::heapfeed::HeapCopy>)> = None;
+            if let Some(batch) = heap_batch {
+                heap_retire = batch.retire;
+                // Route large batches of 4-byte-aligned graphics-heap copies through
+                // GPU compute scatter-copy (1 Dispatch per `from` instead of thousands of CopyBufferRegion).
+                if crate::scatter_copy::enabled() && batch.copies.len() >= 16 {
+                    let mut scatter = Vec::with_capacity(batch.copies.len());
+                    for c in batch.copies {
+                        if crate::scatter_copy::eligible_heap(&c) {
+                            scatter.push(c);
+                        } else {
+                            merged.push(CopyUp {
+                                class: CopyClass::Heap,
+                                to: batch.to.clone(),
+                                from: c.from,
+                                offset: c.offset,
+                                at: c.at,
+                                len: c.len,
+                            });
+                        }
+                    }
+                    let (ok, su, ru, eu) = self.scatter_send_heap(this_submission, &batch.to, &scatter, prof);
+                    sort_us = su;
+                    rec_us = ru;
+                    exec_us = eu;
+                    if !ok {
+                        crate::scatter_copy::note_fallback(scatter.len() as u64);
+                        for c in scatter {
+                            merged.push(CopyUp {
+                                class: CopyClass::Heap,
+                                to: batch.to.clone(),
+                                from: c.from,
+                                offset: c.offset,
+                                at: c.at,
+                                len: c.len,
+                            });
+                        }
                     } else {
-                        heap_fallback.push(c);
+                        scatter_hold = Some((batch.to, scatter));
+                    }
+                } else {
+                    for c in batch.copies {
+                        merged.push(CopyUp {
+                            class: CopyClass::Heap,
+                            to: batch.to.clone(),
+                            from: c.from,
+                            offset: c.offset,
+                            at: c.at,
+                            len: c.len,
+                        });
                     }
                 }
-                if !self.scatter_send(this_submission, &scatter) {
-                    crate::scatter_copy::note_fallback(scatter.len() as u64);
-                    heap_fallback.extend(scatter);
-                }
-            } else {
-                heap_fallback = heap_copies;
             }
-            merged.extend(heap_fallback);
             if !merged.is_empty() {
+                let t_cs = prof.then(std::time::Instant::now);
                 self.copy_send(this_submission, &merged);
+                if let Some(t) = t_cs {
+                    cs_us = t.elapsed().as_micros() as u64;
+                }
             }
+            let t_drop = prof.then(std::time::Instant::now);
+            drop(scatter_hold);
+            drop(merged);
             for send in small_up {
                 if send.own_buffer() {
                     retire(send.upload);
@@ -9041,6 +9191,9 @@ impl Host {
             }
             for buf in heap_retire {
                 retire(buf);
+            }
+            if let Some(t) = t_drop {
+                crate::scatter_copy::note_timings(sort_us, rec_us, exec_us, cs_us, t.elapsed().as_micros() as u64);
             }
         }
         if !owned_gfx.is_empty() {

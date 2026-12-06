@@ -44,9 +44,9 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
-/// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
-/// (4.0.2).
-const HEADERS_VERSION: u32 = (4 << 22) | 2;
+/// `FFX_FRAMEGENERATION_VERSION`: 4.0.1 so the FSR 4.0.1 ML provider accepts
+/// context creation (4.0.2 causes FidelityFX 6).
+const HEADERS_VERSION: u32 = (4 << 22) | 1;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
@@ -272,11 +272,18 @@ impl Context {
             max_render: render,
             format: ffx::surface_format(format),
         };
+        let force_v3 = std::env::var("LARP_FSR_FG_VER").is_ok_and(|v| v.trim() == "3");
         let mut handle: ffx::Context = std::ptr::null_mut();
         // SAFETY: a chain of descriptions that live until the call returns;
         // no allocation callbacks.
-        let mut result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-        if result != OK || handle.is_null() {
+        let mut result = if force_v3 {
+            u32::MAX
+        } else {
+            unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) }
+        };
+        if result == OK && !handle.is_null() {
+            tracing::info!("FSR frame generation: context created with default provider (4.0.1)");
+        } else {
             #[repr(C)]
             struct OverrideVersion {
                 header: Header,

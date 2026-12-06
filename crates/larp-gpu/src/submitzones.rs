@@ -135,6 +135,7 @@ pub(crate) fn report() {
     tracing::info!("submit profile (ms/frame): {}", summary.join(" "));
     crate::scatter_copy::report(frames);
     crate::dlssfg::report_profile(frames);
+    crate::host::report_texsend_profile(frames);
 }
 
 thread_local! {

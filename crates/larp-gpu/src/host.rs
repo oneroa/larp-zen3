@@ -386,11 +386,13 @@ fn copy_runs_sorted(copies: &[CopyUp]) -> Vec<Vec<usize>> {
 }
 
 /// O(N log N) disjoint-vs-overlapping partition for single-destination
-/// `HeapCopy` batches (`scatter_send_heap`): copies whose `[at, at+len)`
-/// intersects no other copy go directly into `run[0]` without touching
-/// `BTreeMap`; only the tiny subset of actually-overlapping copies runs
-/// through [`copy_runs`] in original order. Each output run is sorted by
-/// `(from, at)`.
+/// `HeapCopy` batches (`scatter_send_heap`):
+/// 1. Sort by `(at, Reverse(idx))` so later copies at the same start come first.
+/// 2. Drop copies completely covered by a later copy in O(1) during the scan.
+/// 3. Remaining copies whose `[at, at+len)` intersects no other live copy go
+///    directly into `run[0]` without touching `BTreeMap`; only the tiny subset
+///    of partially-overlapping live copies runs through [`copy_runs`] in
+///    original order. Each output run is sorted by `(from, at)`.
 fn heap_runs_sorted(copies: &[crate::heapfeed::HeapCopy]) -> Vec<Vec<usize>> {
     let n = copies.len();
     if n == 0 {
@@ -400,16 +402,41 @@ fn heap_runs_sorted(copies: &[crate::heapfeed::HeapCopy]) -> Vec<Vec<usize>> {
         return vec![vec![0]];
     }
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by_key(|&i| copies[i].at);
-    let mut over = vec![false; n];
+    order.sort_unstable_by_key(|&i| (copies[i].at, std::cmp::Reverse(i)));
+
+    // Pass 1: drop copies completely covered by a later copy (O(N), zero BTreeMap).
+    let mut live: Vec<usize> = Vec::with_capacity(n);
+    let mut cov_idx = order[0];
+    let mut cov_end = copies[cov_idx].at + copies[cov_idx].len;
+    live.push(cov_idx);
+    for &idx in &order[1..] {
+        let c = &copies[idx];
+        let end = c.at + c.len;
+        if end <= cov_end && idx < cov_idx {
+            // Completely overwritten by later copy `cov_idx` (whose `at <= c.at`).
+            continue;
+        }
+        live.push(idx);
+        if c.at >= cov_end || (idx > cov_idx && end >= cov_end) {
+            cov_idx = idx;
+            cov_end = end;
+        }
+    }
+    let m = live.len();
+    if m <= 1 {
+        return if m == 0 { Vec::new() } else { vec![live] };
+    }
+
+    // Pass 2: detect remaining partial overlaps in O(M).
+    let mut over = vec![false; m];
     let mut over_count = 0usize;
     let mut multi_from = false;
-    let first = &copies[order[0]];
+    let first = &copies[live[0]];
     let first_from = first.from.as_raw() as usize;
     let mut max_end = first.at + first.len;
     let mut max_k = 0usize;
-    for k in 1..n {
-        let c = &copies[order[k]];
+    for k in 1..m {
+        let c = &copies[live[k]];
         if c.from.as_raw() as usize != first_from {
             multi_from = true;
         }
@@ -431,24 +458,24 @@ fn heap_runs_sorted(copies: &[crate::heapfeed::HeapCopy]) -> Vec<Vec<usize>> {
     }
     if over_count == 0 {
         if multi_from {
-            order.sort_unstable_by_key(|&i| {
+            live.sort_unstable_by_key(|&i| {
                 let c = &copies[i];
                 (c.from.as_raw() as usize, c.at)
             });
         }
-        return vec![order];
+        return vec![live];
     }
     crate::scatter_copy::note_overlapped(over_count as u64);
-    let mut disjoint = Vec::with_capacity(n - over_count);
+    let mut disjoint = Vec::with_capacity(m - over_count);
     let mut overlapped = Vec::with_capacity(over_count);
-    for (k, &idx) in order.iter().enumerate() {
+    for (k, &idx) in live.iter().enumerate() {
         if over[k] {
             overlapped.push(idx);
         } else {
             disjoint.push(idx);
         }
     }
-    // Preserve exact original submission order for overlapping copies.
+    // Preserve exact original submission order for partially-overlapping copies.
     overlapped.sort_unstable();
     let places: Vec<(usize, u64, u64)> = overlapped.iter().map(|&i| (0, copies[i].at, copies[i].len)).collect();
     let mut runs: Vec<Vec<usize>> = copy_runs(&places)
@@ -469,6 +496,23 @@ fn heap_runs_sorted(copies: &[crate::heapfeed::HeapCopy]) -> Vec<Vec<usize>> {
         }
     }
     runs
+}
+
+static TEX_SEND_PROF: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn report_texsend_profile(frames: f64) {
+    if !crate::submitzones::profile_on() || frames <= 0.0 {
+        return;
+    }
+    let mips = TEX_SEND_PROF[0].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let drain = TEX_SEND_PROF[1].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let due = TEX_SEND_PROF[2].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let linger = TEX_SEND_PROF[3].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    if mips + drain + due + linger >= 0.05 {
+        tracing::info!(
+            "texsend/frame (ms): mips={mips:.2} drain={drain:.2} due={due:.2} linger={linger:.2}"
+        );
+    }
 }
 
 /// The report's line of the copy queue, per frame: copies and
@@ -6555,12 +6599,16 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        let prof = crate::submitzones::profile_on();
+        let t0 = prof.then(std::time::Instant::now);
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
+        let t1 = prof.then(std::time::Instant::now);
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
+        let t2 = prof.then(std::time::Instant::now);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -6570,6 +6618,7 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        let t3 = prof.then(std::time::Instant::now);
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -6585,6 +6634,13 @@ impl Host {
                 );
                 crate::texevents::nulled();
             }
+        }
+        if let (Some(a), Some(b), Some(c), Some(d)) = (t0, t1, t2, t3) {
+            let e = std::time::Instant::now();
+            TEX_SEND_PROF[0].fetch_add(b.saturating_duration_since(a).as_micros() as u64, Ordering::Relaxed);
+            TEX_SEND_PROF[1].fetch_add(c.saturating_duration_since(b).as_micros() as u64, Ordering::Relaxed);
+            TEX_SEND_PROF[2].fetch_add(d.saturating_duration_since(c).as_micros() as u64, Ordering::Relaxed);
+            TEX_SEND_PROF[3].fetch_add(e.saturating_duration_since(d).as_micros() as u64, Ordering::Relaxed);
         }
     }
 
@@ -6747,7 +6803,8 @@ impl Host {
                             let Some(i) = find(&mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -6770,7 +6827,8 @@ impl Host {
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {

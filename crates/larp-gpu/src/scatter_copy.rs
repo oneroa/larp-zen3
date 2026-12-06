@@ -74,7 +74,7 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: OnceLock<Option<Mutex<State>>> = OnceLock::new();
-static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]; // [copies, dispatches, fallback_copies]
+static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [copies, descs, dispatches, fallback_copies]
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -201,6 +201,8 @@ pub(crate) fn record_runs(
     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut dispatches = 0u64;
     let mut copied = 0u64;
+    let mut descs_written = 0u64;
+    const MAX_COALESCED_BYTES: u64 = 65536;
 
     // SAFETY: live PSO, root signature, mapped ring, and open graphics command list.
     unsafe {
@@ -238,40 +240,63 @@ pub(crate) fn record_runs(
                     j += 1;
                 }
                 let group = &run[i..j];
-                let count = group.len();
-                if count > RING_ENTRIES {
+                let max_count = group.len();
+                if max_count > RING_ENTRIES {
                     // Extremely unlikely (>1M copies in one submission); fall back.
                     return false;
                 }
-                if st.cursor + count > RING_ENTRIES {
+                if st.cursor + max_count > RING_ENTRIES {
                     st.cursor = 0;
                 }
                 let base = st.cursor;
-                let dst_slice = std::slice::from_raw_parts_mut(st.ring_ptr.add(base), count);
-                for (k, &idx) in group.iter().enumerate() {
+                let dst_slice = std::slice::from_raw_parts_mut(st.ring_ptr.add(base), max_count);
+                let mut written = 0usize;
+                let mut cur_src = first.offset;
+                let mut cur_dst = first.at;
+                let mut cur_len = first.len;
+                for &idx in &group[1..] {
                     let c = &copies[idx];
-                    dst_slice[k] = CopyDesc {
-                        src_byte: c.offset as u32,
-                        dst_byte: c.at as u32,
-                        len_dwords: (c.len >> 2) as u32,
-                        _pad: 0,
-                    };
+                    if c.at == cur_dst + cur_len
+                        && c.offset == cur_src + cur_len
+                        && cur_len + c.len <= MAX_COALESCED_BYTES
+                    {
+                        cur_len += c.len;
+                    } else {
+                        dst_slice[written] = CopyDesc {
+                            src_byte: cur_src as u32,
+                            dst_byte: cur_dst as u32,
+                            len_dwords: (cur_len >> 2) as u32,
+                            _pad: 0,
+                        };
+                        written += 1;
+                        cur_src = c.offset;
+                        cur_dst = c.at;
+                        cur_len = c.len;
+                    }
                 }
-                st.cursor += count;
+                dst_slice[written] = CopyDesc {
+                    src_byte: cur_src as u32,
+                    dst_byte: cur_dst as u32,
+                    len_dwords: (cur_len >> 2) as u32,
+                    _pad: 0,
+                };
+                written += 1;
+                st.cursor += written;
 
                 list.SetComputeRootShaderResourceView(1, first.from.GetGPUVirtualAddress());
                 list.SetComputeRootUnorderedAccessView(3, first.to.GetGPUVirtualAddress());
-                // Chunk in case count > 65535 (D3D12 dispatch limit).
+                // Chunk in case written > 65535 (D3D12 dispatch limit).
                 let mut done = 0usize;
-                while done < count {
-                    let chunk = (count - done).min(65535);
+                while done < written {
+                    let chunk = (written - done).min(65535);
                     let params = [chunk as u32, (base + done) as u32];
                     list.SetComputeRoot32BitConstants(0, 2, params.as_ptr().cast(), 0);
                     list.Dispatch(chunk as u32, 1, 1);
                     dispatches += 1;
                     done += chunk;
                 }
-                copied += count as u64;
+                copied += max_count as u64;
+                descs_written += written as u64;
                 i = j;
             }
         }
@@ -283,7 +308,8 @@ pub(crate) fn record_runs(
     }
     let _ = &st.ring_buf;
     STATS[0].fetch_add(copied, Ordering::Relaxed);
-    STATS[1].fetch_add(dispatches, Ordering::Relaxed);
+    STATS[1].fetch_add(descs_written, Ordering::Relaxed);
+    STATS[2].fetch_add(dispatches, Ordering::Relaxed);
     dispatches > 0
 }
 
@@ -292,12 +318,14 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     let c = STATS[0].swap(0, Ordering::Relaxed);
-    let d = STATS[1].swap(0, Ordering::Relaxed);
-    let f = STATS[2].swap(0, Ordering::Relaxed);
+    let ds = STATS[1].swap(0, Ordering::Relaxed);
+    let d = STATS[2].swap(0, Ordering::Relaxed);
+    let f = STATS[3].swap(0, Ordering::Relaxed);
     if c > 0 || d > 0 {
         tracing::info!(
-            "scatter_copy/frame: {:.1} copies in {:.1} dispatches (fallback {:.1})",
+            "scatter_copy/frame: {:.1} copies -> {:.1} descs in {:.1} dispatches (fallback {:.1})",
             c as f64 / frames,
+            ds as f64 / frames,
             d as f64 / frames,
             f as f64 / frames,
         );
@@ -305,5 +333,5 @@ pub(crate) fn report(frames: f64) {
 }
 
 pub(crate) fn note_fallback(n: u64) {
-    STATS[2].fetch_add(n, Ordering::Relaxed);
+    STATS[3].fetch_add(n, Ordering::Relaxed);
 }

@@ -133,6 +133,7 @@ pub(crate) fn report() {
     items.sort_by(|a, b| b.1.total_cmp(&a.1));
     let summary: Vec<String> = items.into_iter().take(12).map(|(n, ms)| format!("{n}={ms:.2}")).collect();
     tracing::info!("submit profile (ms/frame): {}", summary.join(" "));
+    crate::scatter_copy::report(frames);
 }
 
 thread_local! {

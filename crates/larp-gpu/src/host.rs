@@ -323,6 +323,68 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     runs
 }
 
+/// Fast path over [`copy_runs`] for `scatter_send` / `copy_send`: returns
+/// runs of indices into `copies`, each already sorted by `(to, from, at)`.
+/// When no two copies overlap in destination bytes (the common case for
+/// `heapfeed`), this avoids allocating `places`, `kept`, and both `BTreeMap`s.
+fn copy_runs_sorted(copies: &[CopyUp]) -> Vec<Vec<usize>> {
+    if copies.is_empty() {
+        return Vec::new();
+    }
+    if copies.len() == 1 {
+        return vec![vec![0]];
+    }
+    let mut order: Vec<usize> = (0..copies.len()).collect();
+    order.sort_unstable_by_key(|&i| {
+        let c = &copies[i];
+        (c.to.as_raw() as usize, c.at)
+    });
+    let mut overlap = false;
+    let mut multi_from = false;
+    let first = &copies[order[0]];
+    let mut prev_to = first.to.as_raw() as usize;
+    let mut prev_from = first.from.as_raw() as usize;
+    let mut prev_end = first.at + first.len;
+    for &idx in &order[1..] {
+        let c = &copies[idx];
+        let to = c.to.as_raw() as usize;
+        let from = c.from.as_raw() as usize;
+        if to == prev_to {
+            if c.at < prev_end {
+                overlap = true;
+                break;
+            }
+            if from != prev_from {
+                multi_from = true;
+            }
+        }
+        prev_to = to;
+        prev_from = from;
+        prev_end = c.at + c.len;
+    }
+    if !overlap {
+        if multi_from {
+            order.sort_unstable_by_key(|&i| {
+                let c = &copies[i];
+                (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
+            });
+        }
+        return vec![order];
+    }
+    drop(order);
+    let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
+    let mut runs = copy_runs(&places);
+    for run in &mut runs {
+        if run.len() > 1 {
+            run.sort_unstable_by_key(|&i| {
+                let c = &copies[i];
+                (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
+            });
+        }
+    }
+    runs
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
@@ -3495,7 +3557,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+const LATE_MOST: usize = 512;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -6220,16 +6282,7 @@ impl Host {
         if copies.len() < 16 {
             return false;
         }
-        let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        let mut runs = copy_runs(&places);
-        for run in &mut runs {
-            if run.len() > 1 {
-                run.sort_unstable_by_key(|&i| {
-                    let c = &copies[i];
-                    (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
-                });
-            }
-        }
+        let runs = copy_runs_sorted(copies);
         let Some((lease, list)) = self.small_list() else {
             return false;
         };
@@ -6261,16 +6314,9 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        for mut run in copy_runs(&places) {
-            // Entries inside one run are pairwise disjoint in destination bytes, so
-            // sorting by (to, from, at) lets us coalesce adjacent CopyBufferRegion calls.
-            if run.len() > 1 {
-                run.sort_unstable_by_key(|&i| {
-                    let c = &copies[i];
-                    (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
-                });
-            }
+        for run in copy_runs_sorted(copies) {
+            // Entries inside one run are pairwise disjoint in destination bytes,
+            // already sorted by (to, from, at) so we can coalesce adjacent CopyBufferRegion calls.
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -8953,7 +8999,7 @@ impl Host {
         };
         crate::submitzones::to(crate::submitzones::Place::CopyFlush);
         if !small_up.is_empty() || !heap_copies.is_empty() {
-            let mut merged = Vec::with_capacity(small_up.len() + heap_copies.len());
+            let mut merged = Vec::with_capacity(small_up.len());
             for send in &small_up {
                 merged.push(CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
@@ -12429,7 +12475,6 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::submitzones::report();
-            crate::scatter_copy::report(frames);
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

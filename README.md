@@ -110,7 +110,7 @@ This fork builds directly on the work of the community (all GPL-3.0-or-later unl
 - **[VGLALALA/ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)** — empty host command list skipping (`LARP_SKIP_EMPTY_LISTS`) and `Host::execute` / `Host::execute_own` `must_run()` fix.
 - **larp-amd** — lock-free `RangeSet`, AVX2 `changed_runs` shadow diff, DirectStorage scratch reuse, and zero-alloc RT/borrow paths.
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (and **GIMZZY's fork**) — FTZ/DAZ (`LARP_DENORMALS=flush`), Opus decoder pooling, and atomic XMA context-word writes.
-- **iris.radicle.network (`larp` community mirror)** — XMA decode speedup, draw-count release skip, DirectStorage index fix, tint-lookup anti-hang, 64 MiB Wine pipeline worker stack, save-game safety, `native` upscaler mode, and `F10` controller toggle.
+- **[Mythical Larp (`iris.radicle.network`)](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS)** — huge source of stability and performance fixes cherry-picked into this fork (XMA decode speedup, draw-count release skip, DirectStorage destination index fix, tint-lookup anti-hang, 64 MiB Wine pipeline worker stack, save-game safety, GPU buffer sync, `native` upscaler mode, and `F10` controller toggle).
 
 ---
 

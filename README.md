@@ -73,9 +73,13 @@ WAYLAND=1 HDR=off CONSOLE=series-s FSR_FG_VER=4 \
 
 ### Windows x64 (Native)
 
+**GPU compatibility:** Works on **AMD (RDNA 2+)**, **NVIDIA (Turing / GTX 16 / RTX 20+)**, and **Intel Arc** (any D3D12 GPU with Mesh Shaders).
+- On **NVIDIA** or **AMD RDNA 2/3**, set `FSR_FG_VER=3` to use **FSR 3.1.6 Frame Generation** (`FSR_FG_VER=4` targets AMD RDNA 4 / RX 9000 ML FG).
+- Use `-TargetCpu x86-64-v3` (the default) for a universal AVX2 build compatible with all modern Intel & AMD CPUs.
+
 Requirements: Windows 10/11 x64, [Rust](https://rustup.rs/) (toolchain pinned in `rust-toolchain.toml`), Visual Studio Build Tools (C++17 / MSVC), and `dxc.exe` (included in the Windows 10/11 SDK or on `PATH`).
 
-Use the included PowerShell script to build (and optionally package into `dist\larp-win64\`):
+Use the included PowerShell script to build (and optionally package into `dist\larp-win64-*\`):
 
 ```powershell
 # Universal AVX2 build (works on Intel Haswell+ / AMD Zen 1+):
@@ -91,6 +95,14 @@ Or build manually with Cargo:
 cargo build --release -p larp
 target\release\larp.exe run <game dir>\<the title's exe> --execute
 ```
+
+#### Windows Runtime DLLs (Optional but Recommended)
+- **Do not** copy the `vkd3d-proton/` folder on Windows (those DLLs are for Linux/Proton only; Windows uses native D3D12).
+- **FSR Upscaler & Frame Generation:** The title runs without extra DLLs in `native`/`taa` mode. To enable FSR 3/4 upscaling and Frame Generation on Windows, download the official **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases)** and place these signed DLLs next to `larp.exe`:
+  - `amd_fidelityfx_dx12.dll`
+  - `amd_fidelityfx_upscaler_dx12.dll`
+  - `amd_fidelityfx_framegeneration_dx12.dll`
+- **Windows 10 (older D3D12 runtime):** If your Windows 10 build lacks a recent D3D12 runtime, place the `D3D12\` folder (`D3D12Core.dll` / `d3d12SDKLayers.dll`) from the official **[Microsoft DirectX 12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12)** next to `larp.exe`. Windows 11 normally works out of the box.
 
 ### Useful Environment Variables
 - `FSR_FG_VER=4` (default) or `3` — switch between FSR 4.0.1 ML FG and FSR 3.1.6 FG.

@@ -1,32 +1,118 @@
-# larp
+# larp — Zen 3 / RDNA 4 Supercombo Fork
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+A performance-tuned fork of **CNF-Larp-Linux** / **[VIctory](https://github.com/Marvisak/VIctory)** focused on maximizing native FPS, frame pacing, and long-session stability on **Linux (Proton/Wayland)** and **Windows x64** without touching `crates/larp-shader/` (preserving existing shader/pipeline caches).
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+**This repository contains no game files, code, or assets.** You must supply your own unpacked copy of the title. This project is not affiliated with or endorsed by the game's developer or publisher.
 
-## Credits
+---
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors is the base of everything here. Licensed GPL-3.0-or-later; so
-  is this fork.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
-  (GPL-2.0-only) was used as a reference for how the same title behaves under
-  another layer. Fixes inspired by it were written anew in VIctory's code.
+## Key Optimizations & Fixes
 
-## Building
+### CPU & GPU Runtime Hotpath
+- **GPU compute `scatter_copy` for `heapfeed`**: offloads buffer scatter-copies from CPU to GPU compute (`CopyFlush` ~10.5 ms → ~1.5 ms).
+- **Zero-clone `HeapBatch` & O(1) dead-overwrite elimination** in `heap_runs_sorted` (−94% redundant overlaps, −61% sort time).
+- **Skip empty host command lists** (`LARP_SKIP_EMPTY_LISTS=1` by default, ported from ReVictory-RDNA3 with `Host::execute` / `Host::execute_own` `must_run()` safety): skips ~170–220 empty command lists per frame.
+- **Triple-buffered swapchain (`BUFFERS = 3`) & async pacer** for the first generated frame (`Present` ~7.9 ms → ~0.4 ms).
+- **`LATE_MOST = 512` & batched `list::recycle` locks**: eliminates late-list stalls (`Most` ~2–5 ms → 0.0 ms).
+- **AVX2 128-byte-unrolled `larp_read_in_place`** (`crates/larp-gpu/src/safecopy.rs`) and **AVX2 `changed_runs` shadow diff** (from `larp-amd`).
+- **Lock-free `RangeSet`**, **DirectStorage scratch buffer reuse**, and **RT live-holds / borrow release / mip layout zero-allocs**.
+- **`mimalloc` v3 (`0.1.52`)** global allocator (from `larpcity/larp`) + `fat LTO` & `codegen-units = 1` release builds.
 
-Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a
-C++17 compiler, and `dxc` (the one `DXC` names, else the newest of the Windows
-Kits, else `dxc` on the path).
+### Long-Session Stability & Audio
+- **FTZ/DAZ floating-point mode (`LARP_DENORMALS=flush` by default)**: sets MXCSR flush-to-zero and denormals-are-zero on all title threads (matching console behavior), eliminating progressive CPU degradation after 20–30 minutes of gameplay caused by decaying denormal floats in audio filters/reverbs/physics.
+- **Zero-alloc Opus decoding & decoder reuse** (`crates/larp-hle/src/modules/apu.rs`): reuses a per-connection scratch buffer instead of allocating 46 KB per packet and pools reset `OpusDecoder` instances across stream activations.
+- **Atomic XMA context-word updates** (`crates/larp-hle/src/modules/audio.rs`) + XMA decode lock split & speedup.
+- **Stability & anti-hang fixes**: unbounded VRAM growth / GPU heap pinning fix, binoculars/patio hang fix, range-allocator & tint-lookup anti-hang fixes, 64 MiB pipeline worker stack under Wine, DirectStorage destination index fix, and save-game safety.
+
+### Features & Controls
+- **FSR 4.0.1 ML Frame Generation** (`FSR_FG_VER=4`, with `FSR_FG_VER=3` fallback to FSR 3.1.6 FG).
+- **`native` 1:1 upscaler mode**, **`F3` performance HUD**, and **`F10` controller toggle**.
+
+---
+
+## Benchmarks & Test Rig
+
+Tested on a continuous **34-minute** gameplay session (408 five-second samples, **0 errors, 0 warnings, 0 crashes**):
+
+### Test Machine
+- **CPU:** AMD Ryzen 7 5700 (8c/16t Zen 3, 16 MB L3)
+- **GPU:** AMD Radeon RX 9060 XT 16 GB (RDNA 4)
+- **RAM:** 32 GB DDR4
+- **Display / Settings:** 2560×1440, `CONSOLE=series-s`, FSR 4.1.2 Quality + FSR 4.0.1 ML Frame Generation (`2x`), `lod_scale = 0.75`, `grass_lod = default`, `small_cull_threshold = default`
+- **OS / Runtime:** Arch Linux (Omarchy), Hyprland (Wayland), Proton-CachyOS 11.0 (`x86_64_v3`)
+
+### Results (34-minute continuous session)
+| Metric | Result |
+|---|---|
+| **Overall native FPS** | **30.61 fps** (~61 FPS with 2x FG) · median **30.40 fps** · peak **47.00 fps** |
+| **Heavy city (`8k–11k` draws/frame)** | **26.00 fps** avg · **26.30 fps** median · **22.70 fps** p10 · `preparing` **5.94 ms** |
+| **Overall `preparing` / GPU time** | **4.34 ms** preparing · **0.02 ms** GPU |
+| **Long-session stability (0→34 min)** | Q1: `30.07 fps` → Q2: `30.73 fps` → Q3: `30.74 fps` → **Q4: `30.92 fps` (`min 25.10`)** |
+
+*Note:* Heavy-city median improved from `24.40 fps` (`7.15 ms` preparing) to `26.30 fps` (`5.94 ms` preparing) after adding FTZ/DAZ + Opus zero-alloc without thread-priority hijacking (`recordside` / `SetProcessPriorityBoost` hooks were intentionally excluded because they degraded frame pacing under Wine/Linux on 8-core CPUs).
+
+---
+
+## Building & Running
+
+### Linux (Proton / Wine)
+
+Use the included Linux build and launch scripts:
+
+```bash
+./build.sh
+```
+
+Launch with `./launch-linux.sh` (or create a personal wrapper script):
+
+```bash
+WAYLAND=1 HDR=off CONSOLE=series-s FSR_FG_VER=4 \
+  PROTON="/path/to/proton" \
+  ./launch-linux.sh
+```
+
+### Windows x64 (Native)
+
+Requirements: Windows 10/11 x64, [Rust](https://rustup.rs/) (toolchain pinned in `rust-toolchain.toml`), Visual Studio Build Tools (C++17 / MSVC), and `dxc.exe` (included in the Windows 10/11 SDK or on `PATH`).
+
+Use the included PowerShell script to build (and optionally package into `dist\larp-win64\`):
+
+```powershell
+# Universal AVX2 build (works on Intel Haswell+ / AMD Zen 1+):
+.\build-windows.ps1 -TargetCpu x86-64-v3 -Package
+
+# Or tuned specifically for your CPU (e.g. znver3, znver4, native):
+.\build-windows.ps1 -TargetCpu znver3 -Package
+```
+
+Or build manually with Cargo:
 
 ```powershell
 cargo build --release -p larp
 target\release\larp.exe run <game dir>\<the title's exe> --execute
 ```
+
+### Useful Environment Variables
+- `FSR_FG_VER=4` (default) or `3` — switch between FSR 4.0.1 ML FG and FSR 3.1.6 FG.
+- `LARP_DENORMALS=flush` (default) or `0` — toggle MXCSR FTZ/DAZ on title threads.
+- `LARP_SKIP_EMPTY_LISTS=1` (default) or `0` — toggle empty host command list skipping.
+
+---
+
+## Credits
+
+This fork builds directly on the work of the community (all GPL-3.0-or-later unless noted):
+
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors — the foundation of the compatibility layer.
+- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (GPL-2.0-only) — behavioral reference for title fixes.
+- **CNF-Larp-Linux** — Linux/Proton build & launcher base (`build.sh`, `launch-linux.sh`, `vkd3d-proton`).
+- **[larpcity/larp](https://github.com/larpcity/larp)** — `mimalloc` v3 global allocator and Opus scratch-buffer pattern.
+- **[VGLALALA/ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)** — empty host command list skipping (`LARP_SKIP_EMPTY_LISTS`) and `Host::execute` / `Host::execute_own` `must_run()` fix.
+- **larp-amd** — lock-free `RangeSet`, AVX2 `changed_runs` shadow diff, DirectStorage scratch reuse, and zero-alloc RT/borrow paths.
+- **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (and **GIMZZY's fork**) — FTZ/DAZ (`LARP_DENORMALS=flush`), Opus decoder pooling, and atomic XMA context-word writes.
+- **iris.radicle.network (`larp` community mirror)** — XMA decode speedup, draw-count release skip, DirectStorage index fix, tint-lookup anti-hang, 64 MiB Wine pipeline worker stack, save-game safety, `native` upscaler mode, and `F10` controller toggle.
+
+---
 
 ## License
 

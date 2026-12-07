@@ -482,6 +482,7 @@ impl Context {
         unsafe { self.0.add(word).read_volatile() }
     }
 
+    #[allow(dead_code)]
     fn set(self, word: usize, value: u32) {
         // SAFETY: as above.
         unsafe { self.0.add(word).write_volatile(value) }

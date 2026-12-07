@@ -50,12 +50,6 @@
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
-//!
-//! From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later); the first three on by
-//! default since larp-dilih 1.2.3 (`=0` turns each off), the last off unless set:
-//! `LARP_RECORD_SIDE` ([`recordside`]), `LARP_PRIORITY_BOOST`
-//! ([`SetProcessPriorityBoost`]), `LARP_DENORMALS` ([`console_float_mode`]);
-//! `LARP_BULK_CORES` is `larp_gpu::cpus::bulk_thread`.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -68,10 +62,6 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
-
-// `LARP_RECORD_SIDE`: the recording side's priority and processors.
-#[path = "recordside.rs"]
-mod recordside;
 
 /// `GROUP_AFFINITY`.
 #[repr(C)]
@@ -243,12 +233,7 @@ pub fn start() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
-    } else if recordside::on() {
-        // (Sorted and counted; nothing is bound.)
-        larp_gpu::on_frame_thread(frame_thread);
     }
-    recordside::start();
-    boost_start();
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -291,53 +276,31 @@ fn chosen() -> Option<usize> {
     Some(wanted as usize)
 }
 
-/// Whose a bound thread is: the title's, the layer's frame threads, or (a
-/// third side) either's bound by class under `LARP_RECORD_SIDE=1`'s
-/// reserve ([`recordside`]).
+/// Whose a bound thread is.
 #[derive(Clone, Copy)]
 enum Side {
     Title,
     Layer,
-    Record,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads, those
-/// bound by class (the record side's reserve); and binds the host refused.
-static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Threads bound so far: the title's, the layer's frame threads; and binds
+/// the host refused.
+static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
-    bind_mask(thread, side, mask);
-}
-
-/// Binds `thread` to `mask`; false where the host refused.
-fn bind_mask(thread: *mut c_void, side: Side, mask: usize) -> bool {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
-        if BOUND_THREADS[3].fetch_add(1, Relaxed) == 0 {
+        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
                 "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
             );
         }
-        return false;
+        return;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
-    true
-}
-
-/// Binds `thread` of `class` where `LARP_RECORD_SIDE=1`'s reserve puts it,
-/// or, where that does not move it, as [`bind`] does for `side`.
-fn bind_class(thread: *mut c_void, side: Side, class: recordside::Class) {
-    match recordside::live_mask(class) {
-        Some(mask) => {
-            if !bind_mask(thread, Side::Record, mask) {
-                recordside::bind_refused();
-            }
-        }
-        None => bind(thread, side),
-    }
 }
 
 fn current_thread() -> *mut c_void {
@@ -349,19 +312,14 @@ fn current_thread() -> *mut c_void {
 /// point mode ([`console_float_mode`]). Called first by such a thread.
 pub fn title_thread() {
     console_float_mode();
-    if recordside::on() {
-        // (The first is the title's main thread.)
-        recordside::register(current_thread(), recordside::title_thread_class(), 0, false);
-    }
     bind(current_thread(), Side::Title);
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 
-/// Whether title threads get [`FTZ_DAZ`] (`LARP_DENORMALS`, ported from
-/// GIMZZY's fork): unset, `flush` or `1` flush (the default since larp-dilih
-/// 1.2.3, with the thread set); `keep`, `0` or `off` leave the host's mode.
+/// Whether title threads get [`FTZ_DAZ`] (`LARP_DENORMALS`): unset, `flush`
+/// or `1` flush; `keep`, `0` or `off` leave the host's mode.
 fn flush_denormals() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -376,12 +334,8 @@ fn flush_denormals() -> bool {
 }
 
 /// Sets flush-to-zero and denormals-are-zero on the calling thread, as the
-/// console runs title code. A Windows thread starts with both off, and the
-/// title's audio (reverb tails, filters and voices fading out) then decays
-/// into denormal floats, which the processor handles 10 to 100 times
-/// slower: the more tails a session has left decaying, the more CPU the
-/// mixer needs, until it misses its 5 ms blocks and the sound crackles
-/// (after 20 to 30 minutes of play, the CPU time rising all the while).
+/// console runs title code (avoids 10-100x slowdowns from decaying audio/filter
+/// subnormals over long sessions).
 pub fn console_float_mode() {
     if flush_denormals() {
         set_ftz_daz();
@@ -422,44 +376,25 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
-    if recordside::on() {
-        let class = recordside::frame_thread_class();
-        recordside::register(current_thread(), class, 0, false);
-        bind_class(current_thread(), Side::Layer, class);
-        return;
-    }
     bind(current_thread(), Side::Layer);
-}
-
-/// The processors `LARP_RECORD_SIDE=1`'s reserve keeps for the record side,
-/// while it is live (the XMA decoder's line in `audio` says how often the
-/// decoder ran on them); `None` otherwise.
-pub fn record_reserve_mask() -> Option<usize> {
-    recordside::live_mask(recordside::Class::Render)
-}
-
-/// A hybrid host's slow cores within the process's processors (none on
-/// homogeneous CPUs; `LARP_RECORD_SIDE` defaults to `priority` only).
-fn slow_cores() -> Option<usize> {
-    None
 }
 
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
-    let now: [u64; 4] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
     tracing::debug!(
-        "thread placement: bound so far: {} title threads, {} frame threads, {} by class; {} binds refused",
+        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
+         {} binds refused",
         now[0],
         now[1],
-        now[2],
-        now[3]
+        now[2]
     );
 }
 
@@ -478,10 +413,6 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    let original = (start as usize, parameter as usize);
-    let sorted = recordside::on();
-    // The title's start routine behind ours, which sets the console's
-    // floating point mode first ([`title_start`]).
     let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
         // SAFETY: the title passes a thread start routine.
         let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
@@ -499,22 +430,14 @@ pub extern "system" fn CreateThread(
         }
         thread
     };
-    if bound_to().is_none() && !sorted {
+    if bound_to().is_none() {
         return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
     }
-    if sorted {
-        // (Before it runs: its priority under `1` too.)
-        let (class, detail) = recordside::title_class(original.0, original.1);
-        recordside::register(thread, class, detail, true);
-        recordside::created(thread, class);
-        bind_class(thread, Side::Title, class);
-    } else {
-        bind(thread, Side::Title);
-    }
+    bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
@@ -526,9 +449,6 @@ pub extern "system" fn CreateThread(
 /// better cores); in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    if recordside::on() {
-        recordside::title_affinity(thread);
-    }
     match bound_to() {
         Some(bound) => {
             SAID.call_once(|| {
@@ -628,9 +548,6 @@ pub extern "system" fn SetThreadGroupAffinity(
     previous: *mut GroupAffinity,
 ) -> i32 {
     let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
-    if recordside::on() {
-        recordside::title_affinity(thread);
-    }
     if affinity.is_null() {
         return set(thread, affinity, previous);
     }
@@ -659,176 +576,6 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
-/// A title image's priority for a thread: the host's call as it is, unless
-/// `LARP_RECORD_SIDE` is set, which counts it by the thread's class and,
-/// under `1`'s `priority`, holds the render and recording threads at their
-/// mapped level ([`recordside`]).
-pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    if !recordside::on() {
-        return host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority);
-    }
-    recordside::title_priority(thread, priority)
-}
-
-/// What `LARP_PRIORITY_BOOST` asks for about the title's
-/// `SetProcessPriorityBoost` (the title turns the host's wake boost off for
-/// the whole process at its start, 0x1421b5cf7, so the layer's threads lose
-/// it too): `0`/`off`, passed on as asked; unset, `keep` (the default since
-/// larp-dilih 1.2.3); `report`, counted and said, passed
-/// on as asked; `keep`, a call asking to turn the boost off is answered done
-/// and not passed on (counted), so the boost stays on as on any Windows
-/// process; a call asking it on is passed on.
-#[derive(Clone, Copy, PartialEq)]
-enum Boost {
-    Off,
-    Report,
-    Keep,
-}
-
-fn boost_mode() -> Boost {
-    static MODE: OnceLock<Boost> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LARP_PRIORITY_BOOST").as_deref().map(str::trim) {
-        // On (`keep`) by default in larp-dilih 1.2.3, with the thread set (`LARP_RECORD_SIDE`).
-        Err(_) => Boost::Keep,
-        Ok("") | Ok("0") | Ok("off") => Boost::Off,
-        Ok("report") => Boost::Report,
-        Ok("keep") => Boost::Keep,
-        Ok(other) => {
-            tracing::warn!("priority boost: LARP_PRIORITY_BOOST={other} is neither report nor keep; off");
-            Boost::Off
-        }
-    })
-}
-
-fn boost_text() -> &'static str {
-    match boost_mode() {
-        Boost::Off => "unset",
-        Boost::Report => "report",
-        Boost::Keep => "keep",
-    }
-}
-
-/// The title's `SetProcessPriorityBoost` calls: all, those asking the boost
-/// off, those not passed on.
-static BOOST_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// What the title last asked: 0 nothing, 1 the boost on, 2 off.
-static BOOST_ASKED: AtomicU64 = AtomicU64::new(0);
-
-/// Whether the title's calls, as the layer passes them on, leave the
-/// process's boost off (the record-side cycle's arms other than boost
-/// restore this).
-fn boost_disabled_as_passed() -> bool {
-    BOOST_ASKED.load(Relaxed) == 2 && boost_mode() != Boost::Keep
-}
-
-/// Sets this process's wake boost off (`disable` 1) or on (0) with the host's
-/// call on the layer's own process handle; whether it was taken (read back).
-fn set_boost(disable: i32) -> bool {
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
-    set(process, disable) != 0 && boost_now() == Some(disable != 0)
-}
-
-/// Whether this process's wake boost is off now (`None`: not told).
-fn boost_now() -> Option<bool> {
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
-    let mut disabled = 0i32;
-    (get(process, &mut disabled) != 0).then_some(disabled != 0)
-}
-
-fn boost_now_text() -> &'static str {
-    match boost_now() {
-        Some(true) => "off",
-        Some(false) => "on",
-        None => "not told",
-    }
-}
-
-/// The title's `SetProcessPriorityBoost` ([`Boost`]; under the record-side
-/// cycle's boost arm a call asking the boost off is held as under `keep`).
-pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
-    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
-    let mode = boost_mode();
-    if mode == Boost::Off && !recordside::boost_cycle() {
-        return set(process, disable);
-    }
-    BOOST_CALLS[0].fetch_add(1, Relaxed);
-    if disable != 0 {
-        BOOST_CALLS[1].fetch_add(1, Relaxed);
-    }
-    BOOST_ASKED.store(if disable != 0 { 2 } else { 1 }, Relaxed);
-    let own = {
-        let id = host!("kernel32.dll", "GetProcessId": extern "system" fn(*mut c_void) -> u32)(process);
-        id != 0 && id == host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)()
-    };
-    let arm = recordside::boost_arm_now();
-    if disable != 0 && (mode == Boost::Keep || arm) {
-        BOOST_CALLS[2].fetch_add(1, Relaxed);
-        if arm {
-            recordside::boost_call_held();
-        }
-        tracing::info!(
-            disable,
-            own_process = own,
-            calls = BOOST_CALLS[0].load(Relaxed),
-            boost_now = boost_now_text(),
-            "priority boost (LARP_PRIORITY_BOOST={}{}): the title's SetProcessPriorityBoost asks the wake boost off; \
-             answered done, not passed on",
-            boost_text(),
-            if arm { ", the record-side cycle's boost arm" } else { "" }
-        );
-        return 1;
-    }
-    let done = set(process, disable);
-    tracing::info!(
-        disable,
-        own_process = own,
-        done,
-        calls = BOOST_CALLS[0].load(Relaxed),
-        boost_now = boost_now_text(),
-        "priority boost (LARP_PRIORITY_BOOST={}): the title's SetProcessPriorityBoost, passed on as asked",
-        boost_text()
-    );
-    done
-}
-
-/// Says `LARP_PRIORITY_BOOST`'s mode and has its line said at exit.
-fn boost_start() {
-    if boost_mode() == Boost::Off {
-        return;
-    }
-    tracing::info!(
-        "priority boost (LARP_PRIORITY_BOOST={}): {}; the process's wake boost is {} now; a line at each of the title's \
-         calls and at exit",
-        boost_text(),
-        if boost_mode() == Boost::Keep {
-            "the title's calls asking the wake boost off are answered done and not passed on"
-        } else {
-            "the title's calls are counted and passed on as asked"
-        },
-        boost_now_text()
-    );
-    unsafe extern "C" {
-        fn atexit(f: extern "C" fn()) -> i32;
-    }
-    extern "C" fn at_crt_exit() {
-        let _ = std::panic::catch_unwind(|| {
-            tracing::info!(
-                "priority boost (LARP_PRIORITY_BOOST={}, at exit): the title's SetProcessPriorityBoost calls {}, asking \
-                 the boost off {}, not passed on {}; the process's wake boost is {} now",
-                boost_text(),
-                BOOST_CALLS[0].load(Relaxed),
-                BOOST_CALLS[1].load(Relaxed),
-                BOOST_CALLS[2].load(Relaxed),
-                boost_now_text()
-            )
-        });
-    }
-    // SAFETY: registers a function of ours with the C runtime.
-    unsafe { atexit(at_crt_exit) };
-}
-
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -838,73 +585,6 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![
-            hle_export!(SetThreadGroupAffinity),
-            hle_export!(SetThreadAffinityMask),
-            hle_export!(CreateThread),
-            hle_export!(SetThreadPriority),
-            hle_export!(SetProcessPriorityBoost),
-        ],
-    }
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-mod tests {
-    use super::*;
-
-    fn mxcsr() -> u32 {
-        let mut csr = 0u32;
-        // SAFETY: reads this thread's SSE control word.
-        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
-        csr
-    }
-
-    extern "system" fn report(out: *mut c_void) -> u32 {
-        // A denormal times one: kept with the bits off, zero with them on.
-        let tiny = std::hint::black_box(f32::from_bits(1));
-        // SAFETY: the test passes a `[u32; 2]` that outlives the thread.
-        unsafe { out.cast::<[u32; 2]>().write([mxcsr(), (tiny * std::hint::black_box(1.0f32)).to_bits()]) };
-        7
-    }
-
-    /// The float mode flushes denormals on the thread that sets it.
-    #[test]
-    fn ftz_daz_flushes_denormals() {
-        let seen = std::thread::spawn(|| {
-            set_ftz_daz();
-            let mut seen = [0u32; 2];
-            report((&raw mut seen).cast());
-            seen
-        })
-        .join()
-        .unwrap();
-        assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
-        assert_eq!(seen[1], 0, "the denormal was kept");
-    }
-
-    /// A title thread's own routine gets its parameter and gives its exit
-    /// code (wrapped or not, by `LARP_DENORMALS`), flushed when the switch is on.
-    #[test]
-    fn title_threads_start_as_asked() {
-        let mut seen = [0u32; 2];
-        let thread = CreateThread(
-            std::ptr::null(),
-            0,
-            report as *const c_void,
-            (&raw mut seen).cast(),
-            0,
-            std::ptr::null_mut(),
-        );
-        assert!(!thread.is_null());
-        let wait = host!("kernel32.dll", "WaitForSingleObject": extern "system" fn(*mut c_void, u32) -> u32);
-        let code = host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
-        assert_eq!(wait(thread, 10_000), 0);
-        let mut exit = 0;
-        assert!(code(thread, &mut exit) != 0);
-        assert_eq!(exit, 7);
-        if flush_denormals() {
-            assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
-        }
-        host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
     }
 }

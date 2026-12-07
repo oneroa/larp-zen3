@@ -1,4 +1,4 @@
-# larp — Zen 3 / RDNA 4 Supercombo Fork
+# larp-zen3
 
 A performance-tuned fork of **CNF-Larp-Linux** / **[VIctory](https://github.com/Marvisak/VIctory)** focused on maximizing native FPS, frame pacing, and long-session stability on **Linux (Proton/Wayland)** and **Windows x64** without touching `crates/larp-shader/` (preserving existing shader/pipeline caches).
 

@@ -493,7 +493,13 @@ impl Context {
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        // SAFETY: inside the context array; context words are 4-byte aligned.
+        let w = unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.add(word)) };
+        let _ = w.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |v| Some((v & !mask) | ((value << shift) & mask)),
+        );
     }
 
     fn channels(self) -> usize {

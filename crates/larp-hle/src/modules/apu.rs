@@ -137,6 +137,12 @@ struct State {
     results: VecDeque<ApuResult>,
     commands: u32,
     dequeued: u32,
+    /// Decoded frames scratch buffer reused across commands (larpcity 99dfaf281),
+    /// avoiding a 46 KB heap allocation per Opus packet on the title's audio thread.
+    scratch: Vec<f32>,
+    /// Reset decoders kept from deactivated streams for reuse on next activation
+    /// (GIMZZY / DropItLikeItsHot 22aaa0b), avoiding heap fragmentation in long sessions.
+    spare: Vec<OpusDecoder>,
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -204,6 +210,8 @@ pub extern "system" fn XApuConnect(
             results: VecDeque::new(),
             commands: 0,
             dequeued: 0,
+            scratch: Vec::new(),
+            spare: Vec::new(),
         }),
     });
     // SAFETY: checked non-null.
@@ -263,14 +271,19 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
+    let state = &mut *state;
     let decoder = &mut state.streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
             let channels = unsafe { command.cast::<Activate>().read_unaligned() }.channels;
             tracing::trace!(stream, channels, "Opus stream: activated");
+            let spare = state.spare.iter().position(|d| d.channels() == channels as usize);
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
+            } else if let Some(i) = spare {
+                *decoder = Some(state.spare.swap_remove(i));
+                S_OK
             } else {
                 match OpusDecoder::new(48_000, channels as usize) {
                     Ok(d) if (1..=2).contains(&channels) => {
@@ -284,7 +297,13 @@ pub extern "system" fn XApuEnqueueCommand(
                 }
             };
         }
-        DEACTIVATE => *decoder = None,
+        DEACTIVATE => {
+            if let Some(mut d) = decoder.take()
+                && d.reset_state().is_ok()
+            {
+                state.spare.push(d);
+            }
+        }
         RESET => {
             if let Some(d) = decoder {
                 let _ = d.reset_state();
@@ -295,7 +314,7 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => process(d, &mut state.scratch, connection.options, &command, &mut result),
                 None => {
                     odd("Opus stream: packet for a stream not active", stream, format_args!(""));
                     result.error = INVALID_STREAM;
@@ -320,7 +339,7 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut OpusDecoder, scratch: &mut Vec<f32>, options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -333,8 +352,12 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let needed = MAX_FRAMES * channels;
+    if scratch.len() < needed {
+        scratch.resize(needed, 0.0);
+    }
+    let pcm = &mut scratch[..needed];
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(e) => {
             odd("Opus stream: packet did not decode", command.id.stream as usize, format_args!("bytes={input_length} {e:?}"));

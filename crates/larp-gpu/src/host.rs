@@ -8346,6 +8346,11 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // ReVictory (#114): our own lists record directly into the host list
+        // (e.g. present copy), so they must never be skipped as empty.
+        for list in runs {
+            list.must_run();
+        }
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
@@ -8803,6 +8808,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
+        list.must_run();
         let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
             return 0;
         };

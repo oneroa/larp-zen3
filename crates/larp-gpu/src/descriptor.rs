@@ -338,7 +338,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -503,6 +503,9 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// mikakod (larp-homie 97bf394): table entries of views with no resource,
+    /// oldest first (`LARP_VIEW_LEAKS`).
+    ownerless: std::collections::VecDeque<(u32, u32)>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -513,6 +516,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -703,11 +707,16 @@ fn constant_of(i: u32, generation: u32) -> View {
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    let (resource, desc) = if view_leaks() {
+        (crate::resource::placed_desc_key(resource), normalize_placed_desc(unordered, desc))
+    } else {
+        (*resource, *desc)
+    };
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, *resource, rest),
+        (unordered, resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -740,6 +749,78 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
     kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
 }
 
+/// Stops unbounded view-table growth in long sessions (`LARP_VIEW_LEAKS`, on by
+/// default; `=0` disables): zeroes placed-view padding (larp-homie a3e5531,
+/// unluckiestly) and caps ownerless views at 1M (larp-homie 97bf394, mikakod).
+pub(crate) fn view_leaks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_VIEW_LEAKS")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+        if on {
+            tracing::info!(
+                "views: placed-view padding normalized and ownerless views capped at {} (LARP_VIEW_LEAKS=1)",
+                ownerless_cap()
+            );
+        }
+        on
+    })
+}
+
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_OWNERLESS_VIEWS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(if std::env::var("LARP_VIEW_LEAKS").ok().is_some_and(|v| matches!(v.trim(), "0" | "off")) {
+                0
+            } else {
+                1 << 20
+            })
+    })
+}
+
+fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
+    let mut out = [0u32; 16];
+    let used = if unordered {
+        match desc[1] {
+            1 => 9,  // Buffer
+            2 => 3,  // Texture1D
+            3 => 5,  // Texture1DArray
+            4 => 4,  // Texture2D
+            5 => 6,  // Texture2DArray
+            6 => 3,  // Texture2DMS
+            7 => 4,  // Texture2DMSArray
+            8 => 5,  // Texture3D
+            _ => 10,
+        }
+    } else {
+        match desc[1] {
+            1 => 9,  // Buffer
+            2 => 7,  // Texture1D
+            3 => 9,  // Texture1DArray
+            4 => 8,  // Texture2D
+            5 => 10, // Texture2DArray
+            6 => 4,  // Texture2DMS
+            7 => 6,  // Texture2DMSArray
+            8 => 7,  // Texture3D
+            9 => 7,  // TextureCube
+            10 => 9, // TextureCubeArray
+            11 => 6, // RaytracingAccelerationStructure
+            _ => 10,
+        }
+    };
+    out[..used].copy_from_slice(&desc[..used]);
+    if !unordered {
+        out[3] = 0;
+    }
+    out[10] = desc[10];
+    out[11] = desc[11];
+    out
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -763,6 +844,39 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_kept(view, ownerless_cap())
+    }
+
+    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        if cap == 0 {
+            return self.entry_made(view);
+        }
+        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if ownerless && fresh {
+            self.ownerless.push_back((words[0], words[1]));
+            while self.ownerless.len() > cap {
+                let Some((i, generation)) = self.ownerless.pop_front() else { break };
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1429,6 +1543,11 @@ pub(crate) extern "system" fn create_placed_srv(
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
+        let (resource, desc) = if view_leaks() {
+            (crate::resource::placed_desc_key(&resource), normalize_placed_desc(false, &desc))
+        } else {
+            (resource, desc)
+        };
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
@@ -1511,6 +1630,11 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = if view_leaks() {
+            (crate::resource::placed_desc_key(&resource), normalize_placed_desc(true, &desc))
+        } else {
+            (resource, desc)
+        };
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1527,6 +1651,16 @@ fn placed_record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
+    // With normalized padding, a view of a texture placed where one of the same
+    // shape was reuses the same record; force remake so the slot does not keep
+    // the released texture's copy (avoids black squares at load-in).
+    if view_leaks()
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.remake(index, handle, host::By::Write);
+        return;
+    }
     mirror(handle, host::By::Write);
 }
 

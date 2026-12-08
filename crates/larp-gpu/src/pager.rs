@@ -434,6 +434,30 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Pages returned to the free pool but kept committed (`LARP_ARENA_KEEP`).
+    kept_bits: Vec<u64>,
+    kept: u32,
+}
+
+/// `LARP_ARENA_KEEP=<MB>` (default 256 MB; `0` disables): keeps up to that many
+/// MB of returned arena pages committed instead of calling `VirtualFree` and
+/// re-committing + zero-filling on the next streaming allocation (bandaid).
+fn keep_pages() -> u32 {
+    static PAGES: OnceLock<u32> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let mb: u64 = std::env::var("LARP_ARENA_KEEP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(256);
+        let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
+        if pages > 0 {
+            tracing::info!(
+                mb,
+                "streamed memory: keeping up to {mb} MB of returned arena pages committed (LARP_ARENA_KEEP)"
+            );
+        }
+        pages as u32
+    })
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -453,6 +477,40 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            kept_bits: vec![0; (pages as usize).div_ceil(64)],
+            kept: 0,
+        }
+    }
+
+    fn let_go(&mut self, page: u32, pages: u32) {
+        let keep = keep_pages();
+        if keep > 0 && self.kept + pages <= keep {
+            for p in page..page + pages {
+                let (w, b) = ((p / 64) as usize, p % 64);
+                if let Some(word) = self.kept_bits.get_mut(w)
+                    && *word & 1 << b == 0
+                {
+                    *word |= 1 << b;
+                    self.kept += 1;
+                }
+            }
+            return;
+        }
+        self.decommit(page, pages);
+    }
+
+    fn unkeep(&mut self, page: u32, pages: u32) {
+        if self.kept == 0 {
+            return;
+        }
+        for p in page..page + pages {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if let Some(word) = self.kept_bits.get_mut(w)
+                && *word & 1 << b != 0
+            {
+                *word &= !(1 << b);
+                self.kept -= 1;
+            }
         }
     }
 
@@ -487,7 +545,7 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            self.let_go(page, committed);
             self.buddy.give(page, order);
         }
     }
@@ -502,7 +560,7 @@ impl State {
             if self.written(page, order) {
                 self.resting.push((page, order, committed));
             } else {
-                self.decommit(page, committed);
+                self.let_go(page, committed);
                 self.buddy.give(page, order);
             }
         }
@@ -510,7 +568,7 @@ impl State {
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -528,7 +586,9 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
+        let kept_before = self.kept;
+        self.unkeep(page, pages);
+        COMMITTED.fetch_add(len as u64 - u64::from(kept_before - self.kept) * PAGE as u64, Relaxed);
         true
     }
 

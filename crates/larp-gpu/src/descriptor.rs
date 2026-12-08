@@ -848,17 +848,30 @@ impl Views {
     }
 
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
-        if cap == 0 {
-            return self.entry_made(view);
+        if let Some(&i) = self.index.get(&view) {
+            return [i, self.list[i as usize].1];
         }
-        let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
-        if ownerless && fresh {
+        let ownerless = cap > 0 && view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.list[i as usize].0 = view.clone();
+                i
+            }
+            None => {
+                self.list.push((view.clone(), 1));
+                self.list.len() as u32 - 1
+            }
+        };
+        for r in view.resources().into_iter().filter(|&r| r != 0) {
+            self.by_resource.entry(r).or_default().push(i);
+        }
+        self.index.insert(view, i);
+        let words = [i, self.list[i as usize].1];
+        if ownerless {
             self.ownerless.push_back((words[0], words[1]));
             while self.ownerless.len() > cap {
-                let Some((i, generation)) = self.ownerless.pop_front() else { break };
-                self.free_ownerless(i, generation);
+                let Some((old_i, old_gen)) = self.ownerless.pop_front() else { break };
+                self.free_ownerless(old_i, old_gen);
             }
         }
         words
@@ -874,30 +887,6 @@ impl Views {
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
-    }
-
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
-            None => {
-                let i = match self.free.pop() {
-                    Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
-                    }
-                };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
-                }
-                self.index.insert(view, i);
-                i
-            }
-        };
-        [i, self.list[i as usize].1]
     }
 }
 
@@ -1650,11 +1639,17 @@ fn placed_record(handle: u64, view: View) {
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
+    // Check whether this slot already held the exact same (VIEW_TAG, i, generation)
+    // record (possible after padding normalization when a new texture is placed at
+    // the same address/shape): only in that case force `host.remake` to avoid stale
+    // black squares without paying remake cost on every normal placed write.
+    let same_record = view_leaks() && {
+        // SAFETY: `handle` is a descriptor slot of at least 16 bytes.
+        let prev = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        prev == [VIEW_TAG, i, generation]
+    };
     write_words(handle, i, generation, Some(carried));
-    // With normalized padding, a view of a texture placed where one of the same
-    // shape was reuses the same record; force remake so the slot does not keep
-    // the released texture's copy (avoids black squares at load-in).
-    if view_leaks()
+    if same_record
         && let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {

@@ -1110,58 +1110,6 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result
     Ok(())
 }
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV,
-};
-
-pub(crate) unsafe fn resource_barrier(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
-    // SAFETY: caller guarantees an open command list and valid barriers.
-    unsafe { list.ResourceBarrier(barriers) };
-}
-
-pub(crate) unsafe fn resource_barrier_host(list: &HostList, barriers: &[D3D12_RESOURCE_BARRIER]) {
-    // SAFETY: caller guarantees an open host list and valid barriers.
-    unsafe { list.list.ResourceBarrier(barriers) };
-}
-
-/// Orders earlier GPU reads and writes before subsequent copy commands on
-/// `list` (an enhanced `SYNC_ALL -> SYNC_COPY` global barrier, falling back to
-/// a legacy UAV barrier only if `ID3D12GraphicsCommandList7` is unavailable).
-pub(crate) fn copy_before_on(list: &ID3D12GraphicsCommandList) {
-    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-        record(&list7, &mut [Wait::CopyBefore.global()], &[]);
-    } else {
-        // SAFETY: an open command list.
-        unsafe {
-            resource_barrier(
-                list,
-                &[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }],
-            );
-        }
-    }
-}
-
-/// Orders an earlier copy destination write before a later overlapping copy
-/// write on the same `list`.
-pub(crate) fn copy_waw_on(list: &ID3D12GraphicsCommandList) {
-    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-        record(
-            &list7,
-            &mut [Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST] }],
-            &[],
-        );
-    }
-}
-
-/// Orders copy writes on `list` before subsequent GPU reads/writes (graphics,
-/// compute, indirect, vertex/index, or copies in later command lists on the
-/// same queue).
-pub(crate) fn copy_after_on(list: &ID3D12GraphicsCommandList) {
-    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-        record(&list7, &mut [Wait::CopyAfter.global()], &[]);
-    }
-}
-
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
 /// (`crate::host::HostList::barrier_marks`), for the list numbered `id`
 /// ([`HostList::id`]): taken anew when the number is not the list's now.

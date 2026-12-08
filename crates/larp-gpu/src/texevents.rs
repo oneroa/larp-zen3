@@ -2189,16 +2189,13 @@ pub(crate) fn due() -> Vec<u64> {
 
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
-/// the frame then, the two-stage fence stamp taken once [`LINGER_FRAMES`]
-/// frames have passed (0 until then), the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+/// the frame then, the slot and the texture.
+static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
-/// Frames the submit thread must begin after a texture's release before
-/// stamping its linger for GPU fence completion (matches `crate::slotfree::FRAMES`,
-/// covering frames still being recorded on the render/update threads when the
-/// release arrives).
-const LINGER_FRAMES: u64 = 3;
+/// Frames a slot keeps a released texture: the title's own wait between a
+/// range's last view and its free (`g_frame_render_counter + 2`).
+const LINGER_FRAMES: u64 = 2;
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain ahead of submission `number`, `Host::texture_drain`). The
@@ -2208,14 +2205,11 @@ const LINGER_FRAMES: u64 = 3;
 /// copy): until it is made from a record ([`hold`] takes the released
 /// texture for what the slot shows, and a record of the same texture is
 /// held on it until its copy runs before every reader), or else until
-/// [`LINGER_FRAMES`] frames have gone by and every submission started by
-/// then (including `number`) has finished ([`lingered`]).
+/// submission `number` and every one before it have finished and
+/// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((number, crate::frame::current(), 0, handle, hosted));
+    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -2231,7 +2225,6 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
-    let started = crate::host::started();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -2241,17 +2234,13 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
-            let (number, since, stamp, handle, _) = &mut all[i];
-            if *stamp == 0 && frame >= *since + LINGER_FRAMES {
-                *stamp = started.max(*number).max(1);
-            }
-            if *stamp != 0
-                && *stamp <= finished
+            let (number, since, handle, _) = &all[i];
+            if *number <= finished
+                && since + LINGER_FRAMES <= frame
                 && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
                 && !freed_held(handle)
-                && !crate::slotfree::waits(*handle)
             {
-                let (_, _, _, handle, hosted) = all.swap_remove(i);
+                let (_, _, handle, hosted) = all.swap_remove(i);
                 over.push((handle, hosted));
             } else {
                 i += 1;
@@ -2279,19 +2268,17 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
 
 /// Whether the linger of the slot at `handle`, over by [`lingered`], is
 /// still over: the slot is not held ([`hold`]), not held as freed
-/// ([`freed_held`] / `crate::slotfree::waits`), and shows no texture of the
-/// registry. [`lingered`] decides with no making kept out, and the drain makes
-/// the slot null later; asked again by that null under the lock every making
-/// holds over its judgement (`crate::descriptor::host`
-/// `HostHeap::unmake_shown`), so a hold begun or a making of a registry
-/// texture between the two keeps the slot. Lock order: the registry's, then
-/// [`HELD`]'s, then [`FREED`]'s, then `slotfree::WAITING`.
+/// ([`freed_held`]), and shows no texture of the registry. [`lingered`]
+/// decides with no making kept out, and the drain makes the slot null
+/// later; asked again by that null under the lock every making holds over
+/// its judgement (`crate::descriptor::host` `HostHeap::unmake_shown`), so a
+/// hold begun or a making of a registry texture between the two keeps the
+/// slot. Lock order: the registry's, then [`HELD`]'s, then [`FREED`]'s.
 pub(crate) fn linger_over(handle: u64) -> bool {
     with_registry(|r| {
         !r.by_handle.contains_key(&handle)
             && !(HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
             && !(FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
-            && !crate::slotfree::waits(handle)
     })
 }
 
@@ -3150,42 +3137,6 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
     };
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
-}
-
-/// Texture `resource` (a resource object of ours) is zeroed where the
-/// console's CPU and card share its memory: the title's clear of water set
-/// A through the targets' CPU pointers, which here point at readback
-/// buffers (`crate::copyback::buffers`) and so never reach the card. Its
-/// memory is zeroed and goes up whole into its host copy ahead of the next
-/// submission's lists, as at a lock that writes it ([`lock_written`]); a
-/// host copy made later is filled from it. Without this the card's texture
-/// keeps whatever its memory held (a placed texture shares a heap that
-/// other textures used before it), and the water simulation that reads it
-/// back starts from that. The bytes zeroed, or why none were.
-pub fn zeroed(resource: usize) -> Result<u64, &'static str> {
-    const WRITE_LOCK: u8 = 2;
-    let this = resource as crate::object::This;
-    if !crate::resource::is_resource(this) {
-        return Err("the texture's resource object is not one of the layer's");
-    }
-    if crate::resource::lock_excluded(this).is_some() {
-        return Err("a depth or multisampled texture");
-    }
-    let Some((memory, desc)) = crate::resource::texture_memory(this) else {
-        return Err("the resource object is no texture, or one at a handle");
-    };
-    let size = crate::resource::texture_layout(&desc).map_or(0, |t| t.size);
-    if memory.is_null() || size == 0 {
-        return Err("no console memory or layout");
-    }
-    // SAFETY: the texture's console memory, its layout's size (no larger
-    // than the console's: the layout leaves out the metadata planes); the
-    // title wrote these bytes through the CPU pointer on the console.
-    unsafe { std::ptr::write_bytes(memory.cast_mut(), 0, size as usize) };
-    let flagged = !crate::resource::title_fills(this);
-    let wrote = crate::texture::host_wrote(resource);
-    lock_written(this, WRITE_LOCK, flagged, wrote);
-    Ok(size)
 }
 
 /// The host copy `host` of texture `resource`, whose contents come from the

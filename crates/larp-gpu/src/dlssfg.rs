@@ -568,7 +568,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let Some(copies) = input_copies(&depth, &vectors) else { return };
+    let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -577,22 +577,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
     unsafe {
-        crate::barriers::resource_barrier_host(
-            list,
-            &[
-                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            ],
-        );
-        list.list.CopyResource(&copies.depth, &depth);
-        list.list.CopyResource(&copies.vectors, &vectors);
-        crate::barriers::resource_barrier_host(
-            list,
-            &[
-                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            ],
-        );
+        list.list.ResourceBarrier(&[
+            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        list.list.CopyResource(&copies.depth, depth);
+        list.list.CopyResource(&copies.vectors, vectors);
+        list.list.ResourceBarrier(&[
+            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+        ]);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
@@ -818,40 +812,6 @@ impl Drop for NgxFeature {
 enum Shown {
     Generated(usize),
     Kept,
-}
-
-/// A late pacer cannot display pictures at deadlines already passed.
-/// Keep the newest one due, but never skip the title's own picture.
-fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
-    let mut skipped = 0;
-    while let Some(&(at, shown)) = waiting.front() {
-        if at > now { break; }
-        waiting.pop_front();
-        if shown == Shown::Kept || waiting.front().is_none_or(|&(next, _)| next > now) {
-            return Some((shown, skipped));
-        }
-        skipped += 1;
-    }
-    None
-}
-
-#[cfg(test)]
-#[test]
-fn late_pacer_skips_only_superseded_generated_pictures() {
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    let batch = || VecDeque::from([(at(8), Shown::Generated(1)), (at(16), Shown::Generated(2)), (at(24), Shown::Kept)]);
-    let mut q = batch();
-    assert!(take_due(&mut q, at(7)).is_none());
-    for (ms, want) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
-        assert!(take_due(&mut q, at(ms)) == Some((want, 0)));
-    }
-    let mut q = batch();
-    assert!(take_due(&mut q, at(17)) == Some((Shown::Generated(2), 1)));
-    assert!(take_due(&mut q, at(24)) == Some((Shown::Kept, 0)));
-    let mut q = batch();
-    assert!(take_due(&mut q, at(40)) == Some((Shown::Kept, 2)));
-    assert!(q.is_empty());
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1746,9 +1706,8 @@ fn pacer() {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
-                        && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
+                        && let Some((_, shown)) = p.waiting.pop_front()
                     {
-                        if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, shown);
                     }

@@ -483,145 +483,6 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-    /// Fixed-function state already sent to the current host list (`LARP_HOST_DEDUPE`, bandaid).
-    fixed: HostFixed,
-}
-
-/// Whether redundant fixed-function state calls on the same host list are skipped
-/// (`LARP_HOST_DEDUPE`, on by default; `=0` disables).
-fn host_dedupe() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_HOST_DEDUPE")
-            .ok()
-            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
-        if on {
-            tracing::info!("draw: redundant host fixed-function state calls skipped (LARP_HOST_DEDUPE=1)");
-        }
-        on
-    })
-}
-
-/// Fixed-function state already sent on `list` (`HostList::id()`), cleared on
-/// list switch, `State::clear`, and `State::set_again` (bandaid).
-#[derive(Default)]
-struct HostFixed {
-    list: u64,
-    topology: Option<i32>,
-    viewports: Option<Vec<[u32; 6]>>,
-    scissors: Option<Vec<[i32; 4]>>,
-    blend: Option<Option<[u32; 4]>>,
-    stencil: Option<u32>,
-    depth_bounds: Option<[u32; 2]>,
-    list1: Option<Option<ID3D12GraphicsCommandList1>>,
-}
-
-impl HostFixed {
-    fn forget(&mut self) {
-        self.topology = None;
-        self.viewports = None;
-        self.scissors = None;
-        self.blend = None;
-        self.stencil = None;
-        self.depth_bounds = None;
-        self.list1 = None;
-    }
-
-    #[inline]
-    fn at(&mut self, list: &HostList) -> &mut Self {
-        let id = list.id();
-        if self.list != id {
-            self.forget();
-            self.list = id;
-        }
-        self
-    }
-
-    fn topology(&mut self, list: &HostList, host: i32) {
-        let f = self.at(list);
-        if host_dedupe() && f.topology == Some(host) {
-            return;
-        }
-        f.topology = Some(host);
-        // SAFETY: an open list.
-        unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host)) };
-    }
-
-    fn viewports(&mut self, list: &HostList, v: &[D3D12_VIEWPORT]) {
-        let bits = |v: &D3D12_VIEWPORT| {
-            [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits)
-        };
-        let f = self.at(list);
-        let same = f.viewports.as_ref().is_some_and(|had| {
-            had.len() == v.len() && had.iter().zip(v).all(|(h, v)| *h == bits(v))
-        });
-        if host_dedupe() && same {
-            return;
-        }
-        let had = f.viewports.get_or_insert_with(Vec::new);
-        had.clear();
-        had.extend(v.iter().map(bits));
-        crate::draw::viewports(list, v);
-    }
-
-    fn scissors(&mut self, list: &HostList, r: &[RECT]) {
-        let words = |r: &RECT| [r.left, r.top, r.right, r.bottom];
-        let f = self.at(list);
-        let same = f.scissors.as_ref().is_some_and(|had| {
-            had.len() == r.len() && had.iter().zip(r).all(|(h, r)| *h == words(r))
-        });
-        if host_dedupe() && same {
-            return;
-        }
-        let had = f.scissors.get_or_insert_with(Vec::new);
-        had.clear();
-        had.extend(r.iter().map(words));
-        crate::draw::scissors(list, r);
-    }
-
-    fn blend(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        let bits = factor.map(|f| f.map(f32::to_bits));
-        let f = self.at(list);
-        if host_dedupe() && f.blend == Some(bits) {
-            return;
-        }
-        f.blend = Some(bits);
-        crate::draw::blend_factor(list, factor);
-    }
-
-    fn stencil(&mut self, list: &HostList, reference: u32) {
-        let f = self.at(list);
-        if host_dedupe() && f.stencil == Some(reference) {
-            return;
-        }
-        f.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
-    }
-
-    fn depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        let bits = [min.to_bits(), max.to_bits()];
-        let f = self.at(list);
-        if host_dedupe() && f.depth_bounds == Some(bits) {
-            return;
-        }
-        f.depth_bounds = Some(bits);
-        if !host_dedupe() {
-            crate::draw::depth_bounds(list, min, max);
-            return;
-        }
-        let l1 = f.list1.get_or_insert_with(|| {
-            crate::host::host()
-                .is_some_and(|h| h.depth_bounds())
-                .then(|| list.list.cast::<ID3D12GraphicsCommandList1>().ok())
-                .flatten()
-        });
-        #[cfg(feature = "diagnostics")]
-        crate::capture::op(std::ptr::from_ref(list) as usize, || format!("DEPTH BOUNDS {min}..{max}"));
-        if let Some(l1) = l1 {
-            // SAFETY: an open list on a device that supports depth bounds.
-            unsafe { l1.OMSetDepthBounds(min, max) };
-        }
-    }
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -634,22 +495,10 @@ impl HostFixed {
 type InputKey = ((u64, u64), u64, u64, u32);
 
 /// The host resource of a view made at a single slot of a list's own
-/// ([`State::held`]), with its heap and dynamic slot so the slot is nulled
-/// before being given back and dropping the resource.
-struct HeldResource {
-    heap: usize,
-    slot: u32,
-    #[allow(dead_code)]
-    resource: ID3D12Resource,
-}
+/// ([`State::held`]).
+struct HeldResource(#[allow(dead_code)] ID3D12Resource);
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HeldResource {}
-
-fn null_held(held: &[HeldResource]) {
-    for h in held {
-        crate::descriptor::null_dynamic(h.heap, h.slot);
-    }
-}
 
 /// The repeat check found a skipped push of `what` (at `at`, under the
 /// note `note`) missing: counted, the first 16 said.
@@ -948,7 +797,6 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        null_held(&self.held);
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -975,7 +823,6 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        null_held(&self.held);
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -2064,19 +1911,6 @@ fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
     true
 }
 
-/// Binds host address `gpu` as the root CBV at `param`, or with none the
-/// 64 KiB-aligned buffer of zeros (`crate::shadow::zeros`): prevents leaving
-/// an uninitialized or stale freed GPU VA in the root descriptor slot.
-fn root_cbv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
-    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
-        return false;
-    };
-    // SAFETY: an open list; the address is 256-byte aligned and in a live
-    // buffer the list holds or in the buffer of zeros.
-    unsafe { sent.set(list, compute, param, Arg::Cbv, gpu) };
-    true
-}
-
 /// A kind of root argument a bind sends a host list ([`Sent`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -2286,10 +2120,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
-            fixed,
         } = self;
-        fixed.forget();
-        null_held(held);
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -2399,7 +2230,11 @@ impl State {
             }
             t => t,
         };
-        self.fixed.topology(list, host as i32);
+        // SAFETY: an open list.
+        unsafe {
+            list.list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+        };
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2668,17 +2503,17 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(&texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(&texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(&texture, record.depth_desc().as_ref()))
+            Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -2716,28 +2551,28 @@ impl State {
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        self.fixed.viewports(list, viewports);
+        crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
-        self.fixed.scissors(list, rects);
+        crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         self.blend = factor.copied();
-        self.fixed.blend(list, factor);
+        crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         self.stencil = Some(reference);
-        self.fixed.stencil(list, reference);
+        crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         self.depth_bounds = Some([min, max]);
-        self.fixed.depth_bounds(list, min, max);
+        crate::draw::depth_bounds(list, min, max);
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2781,7 +2616,6 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
-        self.fixed.forget();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2794,20 +2628,20 @@ impl State {
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
         if !self.viewports.is_empty() {
-            self.fixed.viewports(list, &self.viewports);
+            crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
             let rects = std::mem::take(&mut self.scissors);
             self.set_scissors(list, &rects);
         }
         if let Some(factor) = self.blend {
-            self.fixed.blend(list, Some(&factor));
+            crate::draw::blend_factor(list, Some(&factor));
         }
         if let Some(reference) = self.stencil {
-            self.fixed.stencil(list, reference);
+            crate::draw::stencil_ref(list, reference);
         }
         if let Some([min, max]) = self.depth_bounds {
-            self.fixed.depth_bounds(list, min, max);
+            crate::draw::depth_bounds(list, min, max);
         }
     }
 
@@ -3369,12 +3203,7 @@ impl State {
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        let ok = if srv {
-                            root_srv_at(&mut self.sent, list, None, param, compute)
-                        } else {
-                            root_cbv_at(&mut self.sent, list, None, param, compute)
-                        };
-                        if !ok {
+                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
                             return false;
                         }
                         continue;
@@ -3397,10 +3226,11 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
-                    if !root_cbv_at(&mut self.sent, list, gpu, param, compute) {
-                        return false;
-                    }
+                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                        continue;
+                    };
+                    // SAFETY: an open list; the address is in live memory.
+                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -4202,7 +4032,7 @@ impl State {
         let before = if on == std::ptr::from_ref(list) as usize && of == target {
             slot
         } else {
-            crate::capture::probe_cells(&list.list, &texture)?
+            crate::capture::probe_cells(&list.list, texture)?
         };
         Some((crate::capture::last_op(), target, before))
     }
@@ -4214,7 +4044,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
-        let Some(after) = crate::capture::probe_cells(&list.list, &texture) else { return };
+        let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
     }
@@ -4748,7 +4578,7 @@ impl State {
                     d.DepthOrArraySize,
                     d.MipLevels,
                     d.Format.0,
-                    crate::host::heap_kind(&t)
+                    crate::host::heap_kind(t)
                 )
             })
         };
@@ -5333,14 +5163,6 @@ impl State {
                 }
                 at += p.len;
             }
-            let padded = (away as u64 * 4).max(1).next_multiple_of(256) as usize / 4;
-            let null = host.title_null();
-            // SAFETY: `place` allocates at least `padded * 4` bytes at `to`.
-            unsafe {
-                for i in at..padded {
-                    to.add(i).write(null);
-                }
-            }
             target = chunk;
         }
         // Diagnostics: the lists' slots that show a destroyed object
@@ -5822,17 +5644,9 @@ impl State {
         words: &[u32],
     ) -> Option<(usize, u64)> {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
-        let padded = (words.len() as u64 * 4).max(1).next_multiple_of(256) as usize / 4;
-        let null = host.title_null();
-        // SAFETY: `place` allocates at least `padded * 4` bytes of the list's
-        // scratch memory, which nothing else writes. Filling the alignment tail
-        // with `title_null` keeps short OOB table loads off stale/zero slots.
-        unsafe {
-            std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
-            for i in words.len()..padded {
-                to.add(i).write(null);
-            }
-        }
+        // SAFETY: room for these words of the list's scratch memory, which
+        // nothing else writes.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
         Some((chunk, offset))
     }
 
@@ -6069,7 +5883,7 @@ impl State {
                     None => {
                         let index = self.single(heap_key, host)?;
                         if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource { heap: heap_key, slot: index, resource });
+                            self.held.push(HeldResource(resource));
                         }
                         index
                     }
@@ -6108,7 +5922,7 @@ impl State {
         };
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource { heap: heap_key, slot: index, resource });
+            self.held.push(HeldResource(resource));
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
@@ -6131,7 +5945,7 @@ impl State {
     ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, twin) {
-            self.held.push(HeldResource { heap: heap_key, slot: index, resource });
+            self.held.push(HeldResource(resource));
         }
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);

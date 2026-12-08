@@ -60,11 +60,11 @@ pub(crate) struct Heap {
     desc: HeapDesc,
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
-    memory: Option<std::sync::Arc<Memory>>,
+    memory: Option<Memory>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
+    host: std::sync::OnceLock<Option<host::HostHeap>>,
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
@@ -84,7 +84,7 @@ impl Heap {
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_deref();
+            return h.as_ref();
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
@@ -96,13 +96,13 @@ impl Heap {
         self.host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
-                let h = std::sync::Arc::new(host::HostHeap::new(self.samplers(), self.desc.count)?);
+                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
             })
-            .as_deref()
+            .as_ref()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -198,23 +198,6 @@ fn mirror(handle: u64, by: host::By) {
     }
 }
 
-/// Acquires a strong reference to the live shader-visible `HostHeap` (and
-/// its owned backing descriptor `Memory`, if any) covering `handle` under
-/// `SHADER_HEAPS`, releasing the registry lock before returning so background
-/// callers never dereference a `Heap` past a concurrent `Heap::drop`.
-fn shader_host(handle: u64) -> Option<(std::sync::Arc<host::HostHeap>, u32, Option<std::sync::Arc<Memory>>)> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let &(_, _, at) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
-    // SAFETY: `SHADER_HEAPS` read lock prevents `Heap::drop` from removing
-    // and freeing this `Heap` while we read its fields and clone `Arc`s.
-    let heap = unsafe { &*(at as *const Heap) };
-    let index = heap.index(handle)?;
-    let host = heap.host.get()?.as_ref()?.clone();
-    Some((host, index, heap.memory.clone()))
-}
-
 /// Makes the host slot for the record at `handle` now, inside a
 /// submission's drain (`crate::texevents`: after the copy of what it shows
 /// is submitted, or once a slot held on what it showed may show it, or its
@@ -223,35 +206,7 @@ fn shader_host(handle: u64) -> Option<(std::sync::Arc<host::HostHeap>, u32, Opti
 /// (`crate::texevents::slot_returning`: its record names no view, and the
 /// slot is made null).
 pub(crate) fn mirror_now(handle: u64) {
-    let target = {
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-        let Some(&(_, _, at)) = heaps
-            .iter()
-            .find(|&&(start, end, _)| (start..end).contains(&handle))
-        else {
-            return;
-        };
-        // SAFETY: `SHADER_HEAPS` read lock prevents concurrent `Heap::drop`.
-        let heap = unsafe { &*(at as *const Heap) };
-        let Some(index) = heap.index(handle) else {
-            return;
-        };
-        if let Some(host) = heap.host.get() {
-            host.as_ref().map(|h| (h.clone(), index, heap.memory.clone()))
-        } else {
-            let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-            match heap.host.get() {
-                None => {
-                    pending.push(index);
-                    None
-                }
-                Some(host) => host.as_ref().map(|h| (h.clone(), index, heap.memory.clone())),
-            }
-        }
-    };
-    if let Some((host, index, _memory)) = target {
-        host.mirror_by(index, handle, host::By::Drain);
-    }
+    mirror(handle, host::By::Drain);
 }
 
 /// The title is about to give the view slot at `handle` back to its pool
@@ -273,7 +228,9 @@ pub fn view_slot_freeing(handle: u64) {
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
 /// shaders pick by index) is told the slot changed.
 pub fn view_slot_freed(handle: u64) {
-    if let Some((host, index, _memory)) = shader_host(handle) {
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
         host.buffer_slot_freed(index);
     }
 }
@@ -291,40 +248,32 @@ pub fn view_slot_freed(handle: u64) {
 /// of its settings and makes the new ones while the old slots still wait
 /// here, so in other slots, and the old targets' memory stayed.
 pub(crate) fn view_slot_returning(handle: u64) {
-    if let Some((host, index, _memory)) = shader_host(handle)
-        && host.needs_return_clear(index)
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+        && host.keeps(index)
     {
-        host.mirror_by(index, handle, host::By::Drain);
+        mirror_now(handle);
     }
 }
 
 /// Makes the host slot for the record at `handle` again, whatever it was
 /// made from (`crate::rt`: a structure view whose top level was built
 /// since; a submission's drain: a slot that shows a loaded handle whose
-/// levels it sent), as `by` makes it. Returns `true` if a live host heap
-/// updated the slot, `false` if no shader-visible host heap holds `handle`.
-pub(crate) fn remake(handle: u64, by: host::By) -> bool {
-    let Some((host, index, _memory)) = shader_host(handle) else {
-        return false;
+/// levels it sent), as `by` makes it.
+pub(crate) fn remake(handle: u64, by: host::By) {
+    let Some((heap, index)) = shader_slot(handle) else {
+        return;
     };
-    host.remake(index, handle, by);
-    true
+    if let Some(Some(host)) = heap.host.get() {
+        host.remake(index, handle, by);
+    }
 }
 
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let &(_, _, at) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
-    // SAFETY: `SHADER_HEAPS` read lock keeps `Heap` and its backing `memory`
-    // alive while we read the descriptor record.
-    let heap = unsafe { &*(at as *const Heap) };
-    heap.index(handle)?;
-    let v = view(handle);
-    drop(heaps);
-    v.as_ref().and_then(structure_address)
+    shader_slot(handle)?;
+    view(handle).as_ref().and_then(structure_address)
 }
 
 /// The title address of the top level a structure view (a shader view of
@@ -342,51 +291,23 @@ pub(crate) fn structure_address(view: &View) -> Option<u64> {
 /// linger (`crate::texevents::lingered`), and the linger is still over
 /// (`host::HostHeap::unmake_shown`). True if it did.
 pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
-    let Some((host, index, _memory)) = shader_host(handle) else {
+    let Some((heap, index)) = shader_slot(handle) else {
         return false;
     };
-    host.unmake_shown(index, handle, texture)
-}
-
-/// Clears the descriptor sub-heap last written to dynamic slot `index` of
-/// the host heap behind `heap` before the slot is given back and its held
-/// resource is dropped.
-pub(crate) fn null_dynamic(heap: usize, index: u32) {
-    let host = {
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-        if heaps.iter().any(|&(_, _, h)| h == heap) {
-            // SAFETY: registered heaps are live (removed when dropped).
-            unsafe { &*(heap as *const Heap) }
-                .host
-                .get()
-                .and_then(|h| h.as_ref())
-                .cloned()
-        } else {
-            None
-        }
-    };
-    if let Some(host) = host {
-        host.clear_dynamic(index);
+    match heap.host.get() {
+        Some(Some(host)) => host.unmake_shown(index, handle, texture),
+        _ => false,
     }
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let host = {
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-        if heaps.iter().any(|&(_, _, h)| h == heap) {
-            // SAFETY: registered heaps are live (removed when dropped).
-            unsafe { &*(heap as *const Heap) }
-                .host
-                .get()
-                .and_then(|h| h.as_ref())
-                .cloned()
-        } else {
-            None
-        }
-    };
-    if let Some(host) = host {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(_, _, h)| h == heap)
+        // SAFETY: registered heaps are live (removed when dropped).
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    {
         host.release(first, n);
     }
 }
@@ -396,7 +317,7 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
         if let Some(Some(host)) = self.host.get() {
-            let host_ptr = std::ptr::from_ref(host.as_ref()) as usize;
+            let host_ptr = std::ptr::from_ref(host) as usize;
             crate::draw::forget_heap(host_ptr);
             crate::memory::forget_heap(host_ptr);
         }
@@ -417,7 +338,7 @@ pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
 /// What our render target views hold: the resource and the view
 /// description, turned into a host view when a command uses them.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) struct RtvRecord {
     tag: u32,
     described: u32,
@@ -582,9 +503,6 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// mikakod (larp-homie 97bf394): table entries of views with no resource,
-    /// oldest first (`LARP_VIEW_LEAKS`).
-    ownerless: std::collections::VecDeque<(u32, u32)>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -595,7 +513,6 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
-    ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -786,16 +703,11 @@ fn constant_of(i: u32, generation: u32) -> View {
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let (resource, desc) = if view_leaks() {
-        (crate::resource::placed_desc_key(resource), normalize_placed_desc(unordered, desc))
-    } else {
-        (*resource, *desc)
-    };
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -828,78 +740,6 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
     kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
 }
 
-/// Stops unbounded view-table growth in long sessions (`LARP_VIEW_LEAKS`, on by
-/// default; `=0` disables): zeroes placed-view padding (larp-homie a3e5531,
-/// unluckiestly) and caps ownerless views at 1M (larp-homie 97bf394, mikakod).
-pub(crate) fn view_leaks() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_VIEW_LEAKS")
-            .ok()
-            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
-        if on {
-            tracing::info!(
-                "views: placed-view padding normalized and ownerless views capped at {} (LARP_VIEW_LEAKS=1)",
-                ownerless_cap()
-            );
-        }
-        on
-    })
-}
-
-fn ownerless_cap() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("LARP_OWNERLESS_VIEWS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(if std::env::var("LARP_VIEW_LEAKS").ok().is_some_and(|v| matches!(v.trim(), "0" | "off")) {
-                0
-            } else {
-                1 << 20
-            })
-    })
-}
-
-fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
-    let mut out = [0u32; 16];
-    let used = if unordered {
-        match desc[1] {
-            1 => 9,  // Buffer
-            2 => 3,  // Texture1D
-            3 => 5,  // Texture1DArray
-            4 => 4,  // Texture2D
-            5 => 6,  // Texture2DArray
-            6 => 3,  // Texture2DMS
-            7 => 4,  // Texture2DMSArray
-            8 => 5,  // Texture3D
-            _ => 10,
-        }
-    } else {
-        match desc[1] {
-            1 => 9,  // Buffer
-            2 => 7,  // Texture1D
-            3 => 9,  // Texture1DArray
-            4 => 8,  // Texture2D
-            5 => 10, // Texture2DArray
-            6 => 4,  // Texture2DMS
-            7 => 6,  // Texture2DMSArray
-            8 => 7,  // Texture3D
-            9 => 7,  // TextureCube
-            10 => 9, // TextureCubeArray
-            11 => 6, // RaytracingAccelerationStructure
-            _ => 10,
-        }
-    };
-    out[..used].copy_from_slice(&desc[..used]);
-    if !unordered {
-        out[3] = 0;
-    }
-    out[10] = desc[10];
-    out[11] = desc[11];
-    out
-}
-
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -923,49 +763,27 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
-        self.entry_kept(view, ownerless_cap())
-    }
-
-    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
-        if let Some(&i) = self.index.get(&view) {
-            return [i, self.list[i as usize].1];
-        }
-        let ownerless = cap > 0 && view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let i = match self.free.pop() {
-            Some(i) => {
-                self.list[i as usize].0 = view.clone();
+        let i = match self.index.get(&view) {
+            Some(&i) => i,
+            None => {
+                let i = match self.free.pop() {
+                    Some(i) => {
+                        self.list[i as usize].0 = view.clone();
+                        i
+                    }
+                    None => {
+                        self.list.push((view.clone(), 1));
+                        self.list.len() as u32 - 1
+                    }
+                };
+                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                    self.by_resource.entry(r).or_default().push(i);
+                }
+                self.index.insert(view, i);
                 i
             }
-            None => {
-                self.list.push((view.clone(), 1));
-                self.list.len() as u32 - 1
-            }
         };
-        for r in view.resources().into_iter().filter(|&r| r != 0) {
-            self.by_resource.entry(r).or_default().push(i);
-        }
-        self.index.insert(view, i);
-        let words = [i, self.list[i as usize].1];
-        if ownerless {
-            self.ownerless.push_back((words[0], words[1]));
-            while self.ownerless.len() > cap {
-                let Some((old_i, old_gen)) = self.ownerless.pop_front() else { break };
-                self.free_ownerless(old_i, old_gen);
-            }
-        }
-        words
-    }
-
-    fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
-            return;
-        };
-        if current != generation || self.index.get(&view) != Some(&i) {
-            return;
-        }
-        self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        self.free.push(i);
+        [i, self.list[i as usize].1]
     }
 }
 
@@ -1193,14 +1011,14 @@ pub(crate) fn make_waiting() {
             // texture without a host copy must go on waiting).
             // (Looked up first: the handle is read only while its heap is
             // there.)
-            let Some((host, index, _memory)) = shader_host(handle) else {
+            let Some((heap, index)) = shader_slot(handle) else {
                 continue;
             };
             let same = match view(handle) {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
-            if same {
+            if same && let Some(Some(host)) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
         }
@@ -1611,11 +1429,6 @@ pub(crate) extern "system" fn create_placed_srv(
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
-        let (resource, desc) = if view_leaks() {
-            (crate::resource::placed_desc_key(&resource), normalize_placed_desc(false, &desc))
-        } else {
-            (resource, desc)
-        };
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
@@ -1698,11 +1511,6 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let (resource, desc) = if view_leaks() {
-            (crate::resource::placed_desc_key(&resource), normalize_placed_desc(true, &desc))
-        } else {
-            (resource, desc)
-        };
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1718,23 +1526,7 @@ fn placed_record(handle: u64, view: View) {
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
-    // Check whether this slot already held the exact same (VIEW_TAG, i, generation)
-    // record (possible after padding normalization when a new texture is placed at
-    // the same address/shape): only in that case force `host.remake` to avoid stale
-    // black squares without paying remake cost on every normal placed write.
-    let same_record = view_leaks() && {
-        // SAFETY: `handle` is a descriptor slot of at least 16 bytes.
-        let prev = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        prev == [VIEW_TAG, i, generation]
-    };
     write_words(handle, i, generation, Some(carried));
-    if same_record
-        && let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
-    {
-        host.remake(index, handle, host::By::Write);
-        return;
-    }
     mirror(handle, host::By::Write);
 }
 
@@ -1877,7 +1669,7 @@ pub(crate) extern "system" fn create_heap(
         (placement.address, None)
     } else {
         match Memory::zeroed(size, 64) {
-            Ok(memory) => (memory.address(), Some(std::sync::Arc::new(memory))),
+            Ok(memory) => (memory.address(), Some(memory)),
             Err(hr) => return hr,
         }
     };

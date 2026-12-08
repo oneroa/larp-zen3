@@ -16,6 +16,8 @@ mod shader;
 mod stamp;
 mod subrender;
 mod translate;
+mod jobpool;
+mod vehfree;
 mod weather;
 
 use std::path::PathBuf;

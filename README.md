@@ -22,7 +22,7 @@ A performance-tuned fork of **CNF-Larp-Linux** / **[VIctory](https://github.com/
 - **FTZ/DAZ floating-point mode (`LARP_DENORMALS=flush` by default)**: sets MXCSR flush-to-zero and denormals-are-zero on all title threads (matching console behavior), eliminating progressive CPU degradation after 20–30 minutes of gameplay caused by decaying denormal floats in audio filters/reverbs/physics.
 - **Zero-alloc Opus decoding & decoder reuse** (`crates/larp-hle/src/modules/apu.rs`): reuses a per-connection scratch buffer instead of allocating 46 KB per packet and pools reset `OpusDecoder` instances across stream activations.
 - **Atomic XMA context-word updates** (`crates/larp-hle/src/modules/audio.rs`) + XMA decode lock split & **precomputed frame-length tables** (−14% XMA decode CPU time, bit-identical, from `dsvk/bandaid`).
-- **Visual, gameplay & stability fixes**: dynamic weather progression on 1.0.2.1, SSR 4×4 reflection reciprocal rounding fix, exact wave32 shader forms (reflections, probes, shadow masks, tiled sun & hair shadows) + blocky RT local shadow fix, BC7 dictionary index fix, audio mixer no-output unlock, concurrent pipeline cache hit fix, unbounded VRAM growth / GPU heap pinning fix, binoculars/patio hang fix, range-allocator & tint-lookup anti-hang fixes, 64 MiB pipeline worker stack under Wine, DirectStorage destination index fix, and save-game safety.
+- **Visual, gameplay & stability fixes**: parallel-for batch-context job-pool scaling (`LARP_JOBPOOL_SCALE=4`, fixes `0x80000003` at `title+0x8F67E7`) & vehicle pool freelist freeze guard (`LARP_VEH_FREELIST_GUARD`, from `Lumice/warp-linux`), dynamic weather progression on 1.0.2.1, SSR 4×4 reflection reciprocal rounding fix, exact wave32 shader forms (reflections, probes, shadow masks, tiled sun & hair shadows) + blocky RT local shadow fix, BC7 dictionary index fix, audio mixer no-output unlock, concurrent pipeline cache hit fix, unbounded VRAM growth / GPU heap pinning fix, binoculars/patio hang fix, range-allocator & tint-lookup anti-hang fixes, 64 MiB pipeline worker stack under Wine, DirectStorage destination index fix, and save-game safety.
 
 ### Features & Controls
 - **FSR 4.0.1 ML Frame Generation** (`FSR_FG_VER=4`, with `FSR_FG_VER=3` fallback to FSR 3.1.6 FG).
@@ -107,6 +107,8 @@ target\release\larp.exe run <game dir>\<the title's exe> --execute
 - `FSR_FG_VER=4` (default) or `3` — switch between FSR 4.0.1 ML FG and FSR 3.1.6 FG.
 - `LARP_DENORMALS=flush` (default) or `0` — toggle MXCSR FTZ/DAZ on title threads.
 - `LARP_SKIP_EMPTY_LISTS=1` (default) or `0` — toggle empty host command list skipping.
+- `LARP_JOBPOOL_SCALE=4` (default, 2..64) or `1` — scales the title's parallel-for batch context pool at boot (prevents `0x80000003` at `title+0x8F67E7`).
+- `LARP_VEH_FREELIST_GUARD=1` (default) or `0` — guards the vehicle memory pool free list against freeze loops.
 
 ---
 
@@ -122,6 +124,7 @@ This fork builds directly on the work of the community (all GPL-3.0-or-later unl
 - **larp-amd** — lock-free `RangeSet`, AVX2 `changed_runs` shadow diff, DirectStorage scratch reuse, and zero-alloc RT/borrow paths.
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (and **GIMZZY's fork**) — FTZ/DAZ (`LARP_DENORMALS=flush`), Opus decoder pooling, and atomic XMA context-word writes.
 - **[dsvk/bandaid](https://github.com/dsvk/bandaid)** — precomputed XMA decode tables (−14% decode CPU, bit-identical).
+- **[Lumice/warp-linux](https://github.com/Lumice/warp-linux)** — `jobpool.rs` (`LARP_JOBPOOL_SCALE=4`, fixing the `0x80000003` `title+0x8F67E7` batch-context crash) and `vehfree.rs` (`LARP_VEH_FREELIST_GUARD` vehicle pool freeze guard).
 - **[Mythical Larp (`iris.radicle.network`)](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS)** — major source of visual, gameplay, and stability fixes cherry-picked into this fork (dynamic weather fix, BC7 decoder fix, wave32 reflection/probe/shadow & blocky RT local shadow fixes, audio mixer unlock, XMA decode speedup, draw-count release skip, DirectStorage destination index fix, tint-lookup anti-hang, 64 MiB Wine pipeline worker stack, save-game safety, GPU buffer sync, `native` upscaler mode, and `F10` controller toggle).
 
 ---

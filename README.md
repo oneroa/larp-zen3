@@ -124,7 +124,7 @@ This fork builds directly on the work of the community (all GPL-3.0-or-later unl
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors — the foundation of the compatibility layer.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (GPL-2.0-only) — behavioral reference for title fixes.
 - **CNF-Larp-Linux** — Linux/Proton build & launcher base (`build.sh`, `launch-linux.sh`, `vkd3d-proton`).
-- **[larpcity/larp](https://github.com/larpcity/larp)** — `mimalloc` v3 global allocator and Opus scratch-buffer pattern.
+- **[larpcity/larp](https://github.com/larpcity/larp)** — `mimalloc` v3 global allocator, Opus scratch-buffer pattern, SSR 4×4 reflection reciprocal rounding fix (`#3251`), zero-alloc copyback deduplication (`#2226`), held queue fence ref safety (`#3033`), and concurrent pipeline cache hit fix (`#2219`).
 - **[VGLALALA/ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)** — empty host command list skipping (`LARP_SKIP_EMPTY_LISTS`) and `Host::execute` / `Host::execute_own` `must_run()` fix.
 - **larp-amd** — lock-free `RangeSet`, AVX2 `changed_runs` shadow diff, DirectStorage scratch reuse, and zero-alloc RT/borrow paths.
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (and **GIMZZY's fork**) — FTZ/DAZ (`LARP_DENORMALS=flush`), Opus decoder pooling, and atomic XMA context-word writes.

@@ -474,6 +474,13 @@ pub struct CopyBack {
     pub set_b: WaterSetB,
     pub set_a_sample: Function,
     pub set_a_pointers: &'static [usize],
+    /// Water set A's ten target objects (title globals; `+0` the made
+    /// target, whose `+8` texture has its resource object at `+0x20`), in
+    /// the order `tex_water_targets_a_clear_cpu_q` zeroes them, and the
+    /// `mov rcx, [rip+disp32]` in that function that loads each one's CPU
+    /// pointer (`+0x10`), checked before the objects are trusted.
+    pub set_a_objects: [usize; 10],
+    pub set_a_loads: [usize; 10],
 }
 
 /// A direct call in title code: where it is and its five bytes.
@@ -1172,6 +1179,170 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// The audio mixer's lock leak, and the title's mode without an audio
+/// output (`apps/larp` `hooks.rs` `audio_mix_unlock`).
+///
+/// `aud_mix_output_streams_q(manager, params)` (title+0x526_7720) takes
+/// the stream manager's lock (`manager+0`, a recursive lock of the title's)
+/// and, when the manager has no output stream (`manager+0x52C` is 0),
+/// returns at once without giving it back. It is the engine's vtable
+/// +0x80 (`aud_engine_mix_q`, title+0x526_7350), which every engine update
+/// (`aud_engine_update_q`, title+0x6D_8DA0, run on a job worker) calls
+/// last; the output setup also calls it to prefill, once the streams
+/// exist. The manager has no stream when the title's setup of the default
+/// playback device failed (`aud_engine_init_devices_q`, title+0x43A_EA20:
+/// the endpoint enumeration, then `ISpatialAudioClient` and its render
+/// stream, all the host's own COM): the engine then runs in its mode
+/// without an output (`aud_engine_set_no_output_q(engine, on)`,
+/// title+0x5A6_5430, `engine+0x3CDF9`). Its first update leaves the lock
+/// held by the job worker, the audio thread (title+0x1E9_5040) waits for it
+/// forever on its next pass, nothing empties the effect command buffers the
+/// game thread fills each tick, and the title breaks in
+/// `aud_cmdbuf_write_q` (title+0x4DC_BC9D) once one is full, about 15 s in
+/// (frame 82). On the console the setup does not fail, so the path is not
+/// taken. The early return is pointed at the function's own unlocking
+/// exit, which ends the same way otherwise: the title then runs, without
+/// sound, and the layer says so when it enters that mode. Whether sound
+/// comes back is up to the title: its recovery thread (title+0x1DA_8740)
+/// sets the outputs up again on a device change and leaves the mode when
+/// the setup had failed at init; entered from the audio loop (no render
+/// endpoint), nothing seen leaves it until the title restarts. The mode is
+/// also the engine's vtable +0x10, so a virtual call elsewhere would reach
+/// the hook too; none was found.
+///
+/// Seen on one PC on its first runs, with the default playback device's
+/// spatial sound never set; after it was set once (Windows Sonic for
+/// Headphones, then Off again) the setup succeeded every time. Which call
+/// failed is not known.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioMixUnlock {
+    /// Offset in the image of the early return's `je rel32` (after the
+    /// lock and `cmp dword [rdi+52Ch], 0`), with its bytes.
+    pub rva: usize,
+    pub bytes: [u8; 6],
+    /// Offset in the image of the function's unlocking exit (`mov rcx,
+    /// rdi`, the epilogue, `vzeroupper` and a jump to the unlock; `rdi`
+    /// holds the manager from before the lock on), with all its bytes. The
+    /// early return's epilogue is the same but for the unlock, so the frame
+    /// is as the exit expects it.
+    pub tail: usize,
+    pub tail_bytes: [u8; 30],
+    /// `aud_engine_set_no_output_q(engine, on)`: `on` (dl) 1 when the
+    /// title gives up on an output, 0 when it has one again; hooked to say
+    /// so, every register kept.
+    pub no_output: Function,
+}
+
+impl AudioMixUnlock {
+    /// The `je rel32` that goes to [`Self::tail`] in place of
+    /// [`Self::bytes`]; `None` if the distance does not fit.
+    pub fn patched(&self) -> Option<[u8; 6]> {
+        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
+        let mut code = [0x0F, 0x84, 0, 0, 0, 0];
+        code[2..].copy_from_slice(&rel.to_le_bytes());
+        Some(code)
+    }
+}
+
+/// The HUD's quick-select wheel, pause/modal flags, and vehicle seat ECS globals.
+///
+/// Sampled strictly on the title's camera/UI thread and published as atomics for
+/// the input polling thread (never walked cross-thread).
+#[derive(Debug, Clone, Copy)]
+pub struct HudWheel {
+    /// Offset of the HUD manager pointer.
+    pub ui_hud_mgr: usize,
+    /// Offset of the HUD component's standard-state vtable function.
+    pub std_state_vfn: usize,
+    /// `joaat("hud_quick_select")`, `joaat("pause_menu")`, `joaat("shop_menu")`.
+    pub quick_select: u32,
+    pub pause_menu: u32,
+    pub shop_menu: u32,
+    /// Offsets of the one-byte frontend/pause flags.
+    pub ui_frontend_active: usize,
+    pub user_pause: usize,
+    pub menu_pause: usize,
+    pub sys_pause: usize,
+    /// Four-byte extra pause flag.
+    pub extra_pause: usize,
+    /// Modal UI manager (`+0x14` u32 count of active modals).
+    pub ui_modal_manager: usize,
+    /// Offset of the local-player pointer.
+    pub local_player: usize,
+    /// Ped/vehicle ECS globals for detecting driver seat (`W`/`S` -> `RT`/`LT`).
+    pub ped_component_stride: usize,
+    pub ped_component_map: usize,
+    pub ped_component_pools: usize,
+    pub ped_pool: usize,
+    pub entity_pool_ped: usize,
+    pub component_registry: usize,
+}
+
+/// Native mouse camera look and vehicle camera auto-centre bypass.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeMouse {
+    /// `look_pull(block, arg)`: `rcx` is the `LookInputBlock`; both orbit and
+    /// first-person cameras call it.
+    pub look_pull: Function,
+    /// Call site of `camFollowAutoCenter::Update(this, flag)` in the vehicle camera.
+    pub auto_centre_call: CallSite,
+    /// Offset in the image of the engine millisecond clock (`u32`).
+    pub engine_time_ms: usize,
+    /// HUD/pause/modal/vehicle-seat anchors.
+    pub hud_wheel: HudWheel,
+}
+
+/// Scaleform UI hooks for live dynamic button prompts.
+#[derive(Debug, Clone, Copy)]
+pub struct PromptMovies {
+    /// `.rdata` vtable slot of `URLBuilder::BuildURL` (`movie_address_builder`).
+    pub movie_address_builder: usize,
+    /// Expected original target RVA stored in `movie_address_builder`.
+    pub movie_address_builder_target: usize,
+    /// UI runtime string assignment (`AssignString(out, c_str)`).
+    pub string_assign: usize,
+    /// `scaleform.gfx.Extensions::getEdgeAAMode` AS3 thunk: called with `null`
+    /// from our patched `mx.core:SpriteAsset` to query the live prompt style index.
+    pub get_edge_aa_mode: Function,
+    /// AS3::Value release helpers used if the return slot holds a refcounted value.
+    pub as3_release_1: usize,
+    pub as3_release_2: usize,
+}
+
+/// Arbitrary-resolution, ultrawide aspect ratio, and FOV scale hooks
+/// (`apps/larp/src/widescreen.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct Widescreen {
+    /// `call 0x5C46E90` inside `frame_settings_fill_device_cfg` (`0x1E0FB30`):
+    /// looks up the requested resolution in the title's fixed five-mode list
+    /// and overwrites `[rsi+0x114]` if matched. For custom sizes our wrapper
+    /// preserves the requested dimensions while keeping the matched mode's
+    /// refresh rate.
+    pub boot_mode_lookup: CallSite,
+    pub boot_mode_lookup_target: usize,
+    /// `call 0x73C790` inside the cached-aspect updater (`0x73C770`), which
+    /// stores the returned aspect into `0x6C32270` (read by `0x73C0D0`).
+    /// For non-16:9 outputs our wrapper supplies the true output aspect while
+    /// leaving `0x73C790` untouched for UI classification.
+    pub aspect_update_call: CallSite,
+    pub aspect_update_target: usize,
+    /// `call 0x3DDC350` inside the camera FOV calculator (`0x4163180`):
+    /// divides `fov * (16/9)` by the returned aspect, which shrinks vertical
+    /// FOV (Vert-) on aspects wider than 16:9. Returning `16/9` for aspects
+    /// wider than 16:9 keeps Hor+ framing.
+    pub fov_aspect_call: CallSite,
+    pub fov_aspect_target: usize,
+    /// `call 0x4163180` inside camera projection setup (`0x41621D8`): applies
+    /// the user's live `fov_scale` multiplier to `[camera + camera_fov_at]`
+    /// and clamps to `[1.0, 130.0]`.
+    pub fov_apply_call: CallSite,
+    pub fov_apply_target: usize,
+    /// Offset of the vertical FOV float (degrees) in the camera struct.
+    pub camera_fov_at: usize,
+    /// Offset in `g_devcfg` of the boot output size (`[u32; 2]`).
+    pub devcfg_output: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1253,7 +1424,9 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub weather: Option<Weather>,
     pub speech: Option<Speech>,
+    pub audio_mix_unlock: Option<AudioMixUnlock>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1761,6 +1934,16 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push r15, r14, r13.
         set_a_sample: Function { rva: 0x124_E100, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         set_a_pointers: &[0x20, 0x38, 0x60, 0x78, 0xA0, 0xB8],
+        // `tex_water_targets_a_create_q` (title+0x1D9_57B0) makes these,
+        // then tail-jumps to the clear.
+        set_a_objects: [
+            0x76B_4250, 0x76B_42F0, 0x76B_4270, 0x76B_4310, 0x76B_4290, 0x76B_4330, 0x76B_42B0, 0x76B_4350, 0x76B_42D0,
+            0x76B_4370,
+        ],
+        set_a_loads: [
+            0x5EB_EA22, 0x5EB_EA46, 0x5EB_EA6A, 0x5EB_EA8E, 0x5EB_EAB2, 0x5EB_EAD6, 0x5EB_EAFA, 0x5EB_EB1E, 0x5EB_EB42,
+            0x5EB_EB66,
+        ],
     }),
     mip_counts: Some(MipCounts {
         // push r15, r14, r13.
@@ -1949,9 +2132,313 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    audio_mix_unlock: Some(AudioMixUnlock {
+        // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
+        rva: 0x526_7747,
+        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        // mov rcx, rdi; add rsp, 468h; pop rbx, rbp, rdi, rsi, r12, r13,
+        // r14, r15; vzeroupper; jmp title+0x4D9_DAB0 (the unlock).
+        tail: 0x526_7C7F,
+        tail_bytes: [
+            0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
+            0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
+        ],
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
+    weather: Some(Weather {
+        // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
+        overtime_persist_patch: Load {
+            rva: 0x3E9_5141,
+            old: &[0x41, 0xB0, 0x01],
+            new: &[0x41, 0x88, 0xD8],
+        },
+        // mov ecx, [rip + 0x06C8DCB6] (m_forceTypeIndex).
+        clear_weather_persist: Function {
+            rva: 0x3EB_8510,
+            entry: &[0x8B, 0x0D, 0xB6, 0xDC, 0xC8, 0x06],
+            rip_relative: &[2],
+        },
+        // push rsi; sub rsp, 20h.
+        reset_weather_overrides: Function {
+            rva: 0x3E8_FC40,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        // push r15, r14, r13.
+        find_weather_in_season: Function {
+            rva: 0x237_0A60,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // push rsi, rdi, rbx; sub rsp, 40h.
+        handoff_to_dynamic: Function {
+            rva: 0x237_0C10,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        // sub rsp, 38h; mov r8, rdx.
+        eval_offset_hours: Function {
+            rva: 0x237_0E40,
+            entry: &[0x48, 0x83, 0xEC, 0x38, 0x49, 0x89, 0xD0],
+            rip_relative: &[],
+        },
+        // mov edx, [rcx]; mov rax, [rip + 0x087D562F] (m_weatherSetsPtr).
+        get_prev_day_pattern: Function {
+            rva: 0x237_0F00,
+            entry: &[0x8B, 0x11, 0x48, 0x8B, 0x05, 0x2F, 0x56, 0x7D, 0x08],
+            rip_relative: &[5],
+        },
+        // push rsi; sub rsp, 50h.
+        update_dynamic: Function {
+            rva: 0x237_0F50,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x50],
+            rip_relative: &[],
+        },
+        // push r14, rsi, rdi, rbx.
+        update_overtime: Function {
+            rva: 0x237_1B40,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        // push rsi, rdi; sub rsp, 28h.
+        weather_clock_save: Function {
+            rva: 0x288_0CB0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push rsi; sub rsp, 20h.
+        weather_clock_load: Function {
+            rva: 0x288_0D50,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        calls: WeatherCalls {
+            lock_mutex: 0x000_4B40,
+            unlock_mutex: 0x4D9_DAB0,
+            condition_is_active: 0x00F_CE80,
+            get_ms_per_game_min: 0x036_39B0,
+            eval_dynamic_at_date: 0x158_12E0,
+            set_weather_cycle_season: 0x237_0890,
+            clear_forced_weather: 0x237_0E70,
+            start_overtime_weather: 0x237_0EB0,
+            find_segment_end_time: 0x237_1ED0,
+            find_segment_start_time: 0x237_1F30,
+            get_time_scale_for_tod: 0x434_5340,
+            frac_day_to_hms: 0x4EB_B950,
+            diff_seconds: 0x51A_CF50,
+            add_seconds: 0x51A_CFB0,
+            add_days: 0x51A_D0A0,
+            epoch_seconds: 0x535_1DC0,
+            days_since_year: 0x535_1DF0,
+        },
+        globals: WeatherGlobals {
+            story_cond_slots: 0x9DF_7A28,
+            story_cond_table_ptr: 0x9DF_7A30,
+            script_mutex: 0xAAD_44E0,
+            atmos_preset_mgr_ptr: 0x856_E340,
+            on_mission_flag: 0x9E4_0E38,
+            clock_paused_flag: 0x7F0_28B3,
+            clock: 0xAB5_CDC0,
+            frame_dt: 0xABB_EF4C,
+            clock_time_scale: 0xAB4_9E78,
+            day_offset: 0xAB4_6140,
+            time_offset: 0xAB4_6144,
+            over_type_idx: 0xAB4_61B0,
+            over_dur_ms: 0xAB4_61B4,
+            over_rem_ms: 0xAB4_61B8,
+            release_dur: 0xAB4_61C0,
+            persist_after_over: 0xAB4_61C5,
+            release_pending: 0xAB4_61C6,
+            hold_until_epoch_sec: 0xAB4_61C8,
+            force_type_idx: 0xAB4_61CC,
+            freeze_weather: 0xAB4_61D0,
+            script_trans_prev: 0xAB4_61E8,
+            script_trans_next: 0xAB4_61EC,
+            override_type_idx: 0xAB4_6418,
+            transition_frac: 0xAB4_651C,
+            day_patterns_ptr: 0xAB4_6528,
+            day_patterns_count: 0xAB4_6530,
+            weather_sets_ptr: 0xAB4_6538,
+            weather_set_count: 0xAB4_6540,
+            active_cycle_idx: 0xAB4_6548,
+            active_season_idx: 0xAB4_654C,
+        },
+        // Opaque progression condition hashes -> minimum (cycle_idx, season_idx), checked highest first.
+        story_stages: [
+            (0x9817_5B29, 3, 0),
+            (0x47B0_3A5C, 2, 0),
+            (0x35C1_167E, 1, 1),
+            (0x63F7_F2EB, 1, 0),
+            (0x0161_2DBB, 0, 1),
+        ],
+    }),
 }];
+
+/// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
+/// `weather.rs`). Addresses the build's compounding weather-lock, seasonal
+/// lookup, overtime release clock-domain, day-0 wraparound, cleanup stub,
+/// and progression-season desync bugs at runtime without modifying any
+/// title files. The season sync (opt-in, `LARP_WEATHER_SEASON_SYNC=1`)
+/// changes the season the next save records.
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    /// Inside `SET_WEATHER_TYPE`: replaces hardcoded `mov r8b, 1` with
+    /// `mov r8b, bl` so temporary (`bPersist == 0`) overtime transitions do
+    /// not leave a permanent forced-weather lock behind.
+    pub overtime_persist_patch: Load,
+    /// `CLEAR_WEATHER_TYPE_PERSIST()`: clears mid-overtime persist flags
+    /// before delegating to the title's release path.
+    pub clear_weather_persist: Function,
+    /// `_RESET_WEATHER_OVERRIDES(ctx)`: no-op lock/unlock stub in this build;
+    /// clears residual forced/frozen weather state when invoked by scripts.
+    pub reset_weather_overrides: Function,
+    /// `FindWeatherInCurrentSeason(type_idx, out_day_off, out_time_off) -> u8`:
+    /// resolves generic or cross-season weather indices through the active
+    /// subseason's loaded in-memory `DayPattern` tables and normalizes
+    /// `out_day_off >= 0`.
+    pub find_weather_in_season: Function,
+    /// `HandoffToDynamic(type_idx, allow_fallback)`: falls back smoothly to
+    /// dynamic weather instead of leaving `force_type_idx` set when lookup
+    /// fails with `allow_fallback == 0`.
+    pub handoff_to_dynamic: Function,
+    /// `EvalOffsetHoursWrapper(hours_ahead, out)`: includes `time_offset`
+    /// (in hours) so forecast queries align with the shifted weather clock.
+    pub eval_offset_hours: Function,
+    /// `GetPrevDayPattern(state) -> *const DayPattern`: fixes unsigned
+    /// `(day_idx - 1) % num_days` wraparound on day 0.
+    pub get_prev_day_pattern: Function,
+    /// `CWeather::UpdateDynamic()`: clears expired/mismatched hold timers,
+    /// reconciles progression-stage seasons monotonically (preserving
+    /// subseasons), and runs a free-roam orphaned-lock watchdog (strictly
+    /// hands-off during missions and active presets).
+    pub update_dynamic: Function,
+    /// `CWeather::UpdateOvertime(allow_complete) -> u8`: aligns Stage-2
+    /// dynamic probe and `hold_until_epoch_sec` to the shifted
+    /// `(clock + day_offset + time_offset)` domain.
+    pub update_overtime: Function,
+    /// Save/load observers for the weather/clock block so post-save grace
+    /// and save-load season reconciliation trigger cleanly.
+    pub weather_clock_save: Function,
+    pub weather_clock_load: Function,
+    pub calls: WeatherCalls,
+    pub globals: WeatherGlobals,
+    /// Progression condition hashes mapped to minimum `(cycle_idx, season_idx)`
+    /// rank, ordered highest stage first.
+    pub story_stages: [(u32, u32, u32); 5],
+}
+
+/// Title functions called by `apps/larp/src/weather.rs`, by offset in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherCalls {
+    pub lock_mutex: usize,
+    pub unlock_mutex: usize,
+    pub condition_is_active: usize,
+    pub get_ms_per_game_min: usize,
+    pub eval_dynamic_at_date: usize,
+    pub set_weather_cycle_season: usize,
+    pub clear_forced_weather: usize,
+    pub start_overtime_weather: usize,
+    pub find_segment_end_time: usize,
+    pub find_segment_start_time: usize,
+    pub get_time_scale_for_tod: usize,
+    pub frac_day_to_hms: usize,
+    pub diff_seconds: usize,
+    pub add_seconds: usize,
+    pub add_days: usize,
+    pub epoch_seconds: usize,
+    pub days_since_year: usize,
+}
+
+/// Title globals read or updated by `apps/larp/src/weather.rs`, by offset in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherGlobals {
+    pub story_cond_slots: usize,
+    pub story_cond_table_ptr: usize,
+    pub script_mutex: usize,
+    pub atmos_preset_mgr_ptr: usize,
+    pub on_mission_flag: usize,
+    pub clock_paused_flag: usize,
+    pub clock: usize,
+    pub frame_dt: usize,
+    pub clock_time_scale: usize,
+    pub day_offset: usize,
+    pub time_offset: usize,
+    pub over_type_idx: usize,
+    pub over_dur_ms: usize,
+    pub over_rem_ms: usize,
+    pub release_dur: usize,
+    pub persist_after_over: usize,
+    pub release_pending: usize,
+    pub hold_until_epoch_sec: usize,
+    pub force_type_idx: usize,
+    pub freeze_weather: usize,
+    pub script_trans_prev: usize,
+    pub script_trans_next: usize,
+    pub override_type_idx: usize,
+    pub transition_frac: usize,
+    pub day_patterns_ptr: usize,
+    pub day_patterns_count: usize,
+    pub weather_sets_ptr: usize,
+    pub weather_set_count: usize,
+    pub active_cycle_idx: usize,
+    pub active_season_idx: usize,
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod weather_tests {
+    use super::*;
+
+    /// Weather detours' RIP-relative displacements point at the globals they
+    /// name, and the overtime persist patch is a same-length 3-byte rewrite.
+    #[test]
+    fn weather_hook_table_is_consistent() {
+        let w = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.weather)
+            .expect("the build's weather entry");
+        assert_eq!(w.overtime_persist_patch.old.len(), w.overtime_persist_patch.new.len());
+        assert_eq!(w.overtime_persist_patch.old, &[0x41, 0xB0, 0x01]);
+        assert_eq!(w.overtime_persist_patch.new, &[0x41, 0x88, 0xD8]);
+
+        // CLEAR_WEATHER_TYPE_PERSIST loads force_type_idx at entry+2.
+        let disp = i32::from_le_bytes(w.clear_weather_persist.entry[2..6].try_into().unwrap()) as isize;
+        let target = (w.clear_weather_persist.rva + 6).wrapping_add_signed(disp);
+        assert_eq!(target, w.globals.force_type_idx);
+
+        // GetPrevDayPattern loads weather_sets_ptr at entry+5.
+        let disp = i32::from_le_bytes(w.get_prev_day_pattern.entry[5..9].try_into().unwrap()) as isize;
+        let target = (w.get_prev_day_pattern.rva + 9).wrapping_add_signed(disp);
+        assert_eq!(target, w.globals.weather_sets_ptr);
+    }
+}
+
+#[cfg(test)]
+mod audio_mix_tests {
+    use super::*;
+
+    /// The early return's `je` is retargeted from the plain epilogue to the
+    /// unlocking exit, and nothing else about the instruction changes.
+    #[test]
+    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+        for h in HOOKS {
+            let Some(p) = h.audio_mix_unlock else { continue };
+            let next = p.rva as i64 + 6;
+            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            assert_eq!(p.bytes[..2], [0x0F, 0x84], "a je rel32");
+            assert!(next + old > p.tail as i64, "the plain epilogue follows the unlocking exit");
+            let new = p.patched().expect("in reach");
+            assert_eq!(new[..2], [0x0F, 0x84]);
+            let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
+            assert_eq!(next + rel, p.tail as i64);
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_mix_unlock)
+            .expect("the build's entry");
+        assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
 }

@@ -13,6 +13,7 @@ A performance-tuned fork of **CNF-Larp-Linux** / **[VIctory](https://github.com/
 - **Zero-clone `HeapBatch` & O(1) dead-overwrite elimination** in `heap_runs_sorted` (−94% redundant overlaps, −61% sort time).
 - **Skip empty host command lists** (`LARP_SKIP_EMPTY_LISTS=1` by default, ported from ReVictory-RDNA3 with `Host::execute` / `Host::execute_own` `must_run()` safety): skips ~170–220 empty command lists per frame.
 - **Host fixed-function state deduplication** (`LARP_HOST_DEDUPE=1` by default, from `dsvk/bandaid`): skips redundant topology, viewport, scissor, blend factor, stencil ref, and depth-bounds D3D12 calls on the same host list and caches `ID3D12GraphicsCommandList1` per list.
+- **Root signature sharing, per-submission buffer objects & `slotfree` fast-path** (from Mythical Larp): creates each distinct host root signature once, sends each buffer object once per submission instead of per list, and stops rescanning stamped slots on every view slot free.
 - **Arena page retention** (`LARP_ARENA_KEEP=256` MB by default, from `dsvk/bandaid`): keeps up to 256 MB of returned streaming arena pages committed instead of constantly decommitting and zero-filling on reuse.
 - **Triple-buffered swapchain (`BUFFERS = 3`) & async pacer** for the first generated frame (`Present` ~7.9 ms → ~0.4 ms).
 - **`LATE_MOST = 512` & batched `list::recycle` locks**: eliminates late-list stalls (`Most` ~2–5 ms → 0.0 ms).
@@ -25,7 +26,7 @@ A performance-tuned fork of **CNF-Larp-Linux** / **[VIctory](https://github.com/
 - **FTZ/DAZ floating-point mode (`LARP_DENORMALS=flush` by default)**: sets MXCSR flush-to-zero and denormals-are-zero on all title threads (matching console behavior), eliminating progressive CPU degradation after 20–30 minutes of gameplay caused by decaying denormal floats in audio filters/reverbs/physics.
 - **Zero-alloc Opus decoding & decoder reuse** (`crates/larp-hle/src/modules/apu.rs`): reuses a per-connection scratch buffer instead of allocating 46 KB per packet and pools reset `OpusDecoder` instances across stream activations.
 - **Atomic XMA context-word updates** (`crates/larp-hle/src/modules/audio.rs`) + XMA decode lock split & **precomputed frame-length tables** (−14% XMA decode CPU time, bit-identical, from `dsvk/bandaid`).
-- **Stability & anti-hang fixes**: unbounded VRAM growth / GPU heap pinning fix, binoculars/patio hang fix, range-allocator & tint-lookup anti-hang fixes, 64 MiB pipeline worker stack under Wine, DirectStorage destination index fix, and save-game safety.
+- **Stability, visual & anti-hang fixes**: unbounded VRAM growth / GPU heap pinning fix, descriptor/RT/resource use-after-free GPU fault fixes, dynamic weather progression fix on 1.0.2.1, FSR FG late-wake pacer fix, BC7 dictionary index fix, exact wave32 shader forms (reflections, probes, shadow masks, tiled sun & hair shadows) + blocky RT local shadow fix, audio mixer no-output unlock, binoculars/patio hang fix, range-allocator & tint-lookup anti-hang fixes, 64 MiB pipeline worker stack under Wine, DirectStorage destination index fix, and save-game safety.
 
 ### Features & Controls
 - **FSR 4.0.1 ML Frame Generation** (`FSR_FG_VER=4`, with `FSR_FG_VER=3` fallback to FSR 3.1.6 FG).
@@ -128,7 +129,7 @@ This fork builds directly on the work of the community (all GPL-3.0-or-later unl
 - **larp-amd** — lock-free `RangeSet`, AVX2 `changed_runs` shadow diff, DirectStorage scratch reuse, and zero-alloc RT/borrow paths.
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (and **GIMZZY's fork**) — FTZ/DAZ (`LARP_DENORMALS=flush`), Opus decoder pooling, and atomic XMA context-word writes.
 - **[dsvk/bandaid](https://github.com/dsvk/bandaid)** (and `larp-homie` contributors **unluckiestly** & **mikakod**) — `LARP_VIEW_LEAKS` (placed-view padding normalization & 1M ownerless-view cap), `LARP_ARENA_KEEP=256`, `LARP_HOST_DEDUPE`, and precomputed XMA decode tables (−14% decode CPU).
-- **[Mythical Larp (`iris.radicle.network`)](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS)** — huge source of stability and performance fixes cherry-picked into this fork (XMA decode speedup, draw-count release skip, DirectStorage destination index fix, tint-lookup anti-hang, 64 MiB Wine pipeline worker stack, save-game safety, GPU buffer sync, `native` upscaler mode, and `F10` controller toggle).
+- **[Mythical Larp (`iris.radicle.network`)](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS)** — major source of performance, visual, and stability fixes cherry-picked into this fork (`slotfree` rescan skip, per-submission buffer objects, shared root signatures, dynamic weather fix, FSR FG late-wake pacer, BC7 decoder fix, wave32 reflection/probe/shadow & blocky RT local shadow fixes, descriptor/RT/resource anti-UAF fixes, audio mixer unlock, XMA decode speedup, draw-count release skip, DirectStorage destination index fix, tint-lookup anti-hang, 64 MiB Wine pipeline worker stack, save-game safety, GPU buffer sync, `native` upscaler mode, and `F10` controller toggle).
 
 ---
 

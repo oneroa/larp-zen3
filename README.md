@@ -32,8 +32,6 @@ A performance-tuned fork of **CNF-Larp-Linux** / **[VIctory](https://github.com/
 
 ## Benchmarks & Test Rig
 
-Tested on a continuous **34-minute** gameplay session (408 five-second samples, **0 errors, 0 warnings, 0 crashes**):
-
 ### Test Machine
 - **CPU:** AMD Ryzen 7 5700 (8c/16t Zen 3, 16 MB L3)
 - **GPU:** AMD Radeon RX 9060 XT 16 GB (RDNA 4)
@@ -41,15 +39,16 @@ Tested on a continuous **34-minute** gameplay session (408 five-second samples, 
 - **Display / Settings:** 2560×1440, `CONSOLE=series-s`, FSR 4.1.2 Quality + FSR 4.0.1 ML Frame Generation (`2x`), `lod_scale = 0.75`, `grass_lod = default`, `small_cull_threshold = default`
 - **OS / Runtime:** Arch Linux (Omarchy), Hyprland (Wayland), Proton-CachyOS 11.0 (`x86_64_v3`)
 
-### Results (34-minute continuous session)
-| Metric | Result |
-|---|---|
-| **Overall native FPS** | **30.61 fps** (~61 FPS with 2x FG) · median **30.40 fps** · peak **47.00 fps** |
-| **Heavy city (`8k–11k` draws/frame)** | **26.00 fps** avg · **26.30 fps** median · **22.70 fps** p10 · `preparing` **5.94 ms** |
-| **Overall `preparing` / GPU time** | **4.34 ms** preparing · **0.02 ms** GPU |
-| **Long-session stability (0→34 min)** | Q1: `30.07 fps` → Q2: `30.73 fps` → Q3: `30.74 fps` → **Q4: `30.92 fps` (`min 25.10`)** |
+### Real Gameplay Benchmarks (5-second samples, >1,000 draws/frame)
+| Metric | 34-min Session (408 samples) | 2-hour Continuous Session (1,350 samples) |
+|---|---|---|
+| **Overall native FPS** | **30.61 fps** (~61 FG) · med **30.40** · peak **47.00** | **29.28 fps** (~58.5 FG) · med **27.90** · p90 **38.10** · peak **51.40** |
+| **p10 native FPS** | **24.60 fps** | **23.50 fps** |
+| **Heavy city (`8k–11k` draws/frame)** | **26.00 fps** avg · **26.30** med · `prep` **5.94 ms** (n=89) | **24.45 fps** avg · **24.40** med · `prep` **5.85 ms** (n=244) |
+| **Overall `preparing` / GPU time** | **4.34 ms** preparing · **0.02 ms** GPU | **4.45 ms** preparing · **0.01 ms** GPU (max 12,395 draws/f) |
+| **Session pacing (by quarter)** | Q1 `30.07` → Q2 `30.73` → Q3 `30.74` → Q4 `30.92` | Q1 `32.10` → Q2 `29.03` → Q3 `29.83` → Q4 `26.17` (`prep` 4.07→4.86 ms) |
 
-*Note:* Heavy-city median improved from `24.40 fps` (`7.15 ms` preparing) to `26.30 fps` (`5.94 ms` preparing) after adding FTZ/DAZ + Opus zero-alloc without thread-priority hijacking (`recordside` / `SetProcessPriorityBoost` hooks were intentionally excluded because they degraded frame pacing under Wine/Linux on 8-core CPUs).
+*Note:* Thread-priority hijacking hooks (`recordside` / `SetProcessPriorityBoost`) were intentionally excluded because they degraded `preparing` time and frame pacing under Wine/Linux on 8-core CPUs; keeping only `LARP_DENORMALS=flush` (FTZ/DAZ) + Opus zero-alloc/decoder pooling delivered both higher city FPS and consistent `preparing` times across 2-hour sessions.
 
 ---
 

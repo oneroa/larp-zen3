@@ -205,6 +205,29 @@ pub fn status() -> String {
     said.join(" ")
 }
 
+/// Upscaler kind for the performance overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpscalerKind {
+    BuiltIn,
+    Dlss,
+    Fsr,
+}
+
+/// Current active upscaler kind, optional FSR version string, and scale.
+pub(crate) fn active_upscaler() -> (UpscalerKind, Option<String>, f32) {
+    let cur = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        t => t,
+    };
+    let kind = match upscaler_of(cur) {
+        DLSS => UpscalerKind::Dlss,
+        FSR => UpscalerKind::Fsr,
+        _ => UpscalerKind::BuiltIn,
+    };
+    let ver = if kind == UpscalerKind::Fsr { crate::fsr::version() } else { None };
+    (kind, ver, 0.0)
+}
+
 /// What the title is answered with: at its first question what is asked,
 /// from then on what its last frame reset took ([`resetting`]).
 fn taken() -> u64 {

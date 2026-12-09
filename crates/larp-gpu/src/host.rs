@@ -114,6 +114,80 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    adapter_info: Option<AdapterInfo>,
+}
+
+/// Cached adapter metadata for the performance overlay.
+#[derive(Clone)]
+pub(crate) struct AdapterInfo {
+    pub(crate) name: String,
+    pub(crate) vendor_id: u32,
+    pub(crate) device_id: u32,
+    pub(crate) dedicated_vram: u64,
+    pub(crate) umd_version: Option<i64>,
+}
+
+pub(crate) fn build_name() -> Option<&'static str> {
+    Some("larp-zen3")
+}
+
+pub(crate) fn total_memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        mem.ullTotalPhys
+    } else {
+        0
+    }
+}
+
+pub(crate) fn smbios_ram_speed() -> Option<String> {
+    None
+}
+
+pub(crate) fn wine_version() -> Option<String> {
+    None
+}
+
+pub(crate) fn windows_version() -> Option<(u32, u32, u32)> {
+    None
+}
+
+impl Host {
+    pub(crate) fn adapter_info(&self) -> Option<&AdapterInfo> {
+        self.adapter_info.as_ref()
+    }
+}
+
+fn process_cpu_percent() -> Option<f32> {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    static PREV: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let mut c = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut e = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut k = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut u = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return None;
+    }
+    let ticks = ((u64::from(k.dwHighDateTime) << 32) | u64::from(k.dwLowDateTime))
+        .wrapping_add((u64::from(u.dwHighDateTime) << 32) | u64::from(u.dwLowDateTime));
+    let now = Instant::now();
+    let mut prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    let out = prev.and_then(|(at, was)| {
+        let wall = now.duration_since(at).as_secs_f64();
+        if wall <= 0.05 {
+            return None;
+        }
+        let active = ticks.saturating_sub(was) as f64 * 1e-7 / wall;
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        Some(((active / logical) * 100.0).clamp(0.0, 100.0) as f32)
+    });
+    *prev = Some((now, ticks));
+    out
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1724,6 +1798,18 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let adapter_info = adapter.as_ref().and_then(|a| {
+            let desc = a.GetDesc1().ok()?;
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            Some(AdapterInfo {
+                name,
+                vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                dedicated_vram: desc.DedicatedVideoMemory as u64,
+                umd_version: None,
+            })
+        });
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -1747,6 +1833,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            adapter_info,
         })
     }
 }
@@ -12633,7 +12720,16 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::second(
+            card_clock_line(frames, ms),
+            process_cpu_percent(),
+            fps,
+            copy_mb,
+            copy_ms,
+            back_mb,
+            back_ms,
+            draws,
+        );
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);

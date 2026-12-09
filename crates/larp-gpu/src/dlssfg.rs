@@ -307,6 +307,20 @@ pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
+/// Summary of active frame generation for the performance overlay: (generator, multiplier, optional version).
+pub(crate) fn fg_summary() -> Option<(Generator, u32, Option<String>)> {
+    let each = generated_each();
+    if each == 0 {
+        return None;
+    }
+    let kind = running()?;
+    let ver = match kind {
+        Generator::Fsr => crate::fsr::version(),
+        Generator::Dlss => None,
+    };
+    Some((kind, each + 1, ver))
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }

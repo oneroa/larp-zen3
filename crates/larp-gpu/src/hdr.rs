@@ -382,6 +382,11 @@ pub(crate) fn prepare(swap_chain: &IDXGISwapChain3) -> bool {
     true
 }
 
+/// Short display label for the performance overlay.
+pub(crate) fn overlay_label() -> &'static str {
+    if back_is_pq() { "HDR10" } else { "SDR" }
+}
+
 /// Sets the swap chain's HDR10 metadata for the look as it is now; whether
 /// it took it.
 fn metadata(swap_chain: &IDXGISwapChain3) -> bool {

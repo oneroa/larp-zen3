@@ -15,7 +15,7 @@ A performance-tuned fork of **CNF-Larp-Linux** / **[VIctory](https://github.com/
 - **Triple-buffered swapchain (`BUFFERS = 3`) & async pacer** for the first generated frame (`Present` ~7.9 ms → ~0.4 ms).
 - **`LATE_MOST = 512` & batched `list::recycle` locks**: eliminates late-list stalls (`Most` ~2–5 ms → 0.0 ms).
 - **AVX2 128-byte-unrolled `larp_read_in_place`** (`crates/larp-gpu/src/safecopy.rs`) and **AVX2 `changed_runs` shadow diff** (from `larp-amd`).
-- **Lock-free `RangeSet`**, **DirectStorage scratch buffer reuse**, and **RT live-holds / borrow release / mip layout zero-allocs**.
+- **Lock-free `RangeSet`**, **DirectStorage scratch buffer reuse**, **per-worker DirectStorage file handles (~4x faster archive streaming, `#3951`)**, **incremental descriptor stage-table sweeping (`#3986`)**, and **RT live-holds / borrow release / mip layout zero-allocs**.
 - **`mimalloc` v3 (`0.1.52`)** global allocator (from `larpcity/larp`) + `fat LTO` & `codegen-units = 1` release builds.
 
 ### Long-Session Stability, Visuals & Audio
@@ -119,7 +119,7 @@ This fork builds directly on the work of the community (all GPL-3.0-or-later unl
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors — the foundation of the compatibility layer.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (GPL-2.0-only) — behavioral reference for title fixes.
 - **CNF-Larp-Linux** — Linux/Proton build & launcher base (`build.sh`, `launch-linux.sh`, `vkd3d-proton`).
-- **[larpcity/larp](https://github.com/larpcity/larp)** — `mimalloc` v3 global allocator, Opus scratch-buffer pattern, SSR 4×4 reflection reciprocal rounding fix (`#3251`), and concurrent pipeline cache hit fix (`#2219`).
+- **[larpcity/larp](https://github.com/larpcity/larp)** — `mimalloc` v3 global allocator, Opus scratch-buffer pattern, per-worker DirectStorage file handles (`#3951`), incremental descriptor stage-table sweep (`#3986`), SSR 4×4 reflection reciprocal rounding fix (`#3251`), concurrent pipeline cache hit fix (`#2219`), DirectStorage store drain fix (`#3292`), and `xgameui` dialog guard (`#3307`).
 - **[VGLALALA/ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)** — empty host command list skipping (`LARP_SKIP_EMPTY_LISTS`) and `Host::execute` / `Host::execute_own` `must_run()` fix.
 - **larp-amd** — lock-free `RangeSet`, AVX2 `changed_runs` shadow diff, DirectStorage scratch reuse, and zero-alloc RT/borrow paths.
 - **[RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot)** (and **GIMZZY's fork**) — FTZ/DAZ (`LARP_DENORMALS=flush`), Opus decoder pooling, and atomic XMA context-word writes.

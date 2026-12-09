@@ -575,6 +575,16 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 let (w, h) = size_of(v);
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
+                // Series S enables a separate 4K UI plane (+0x638 = 1, +0x63C/+0x640 = 3840x2160)
+                // that the compositor scales cleanly to any output size. Series X leaves it off
+                // assuming 4K output, which breaks UI scaling at 1080p/1440p/720p. Enable the
+                // separate 4K UI plane whenever a non-4K output resolution is requested (the
+                // enlarged 192 MiB back-buffer pool in hooks.rs fits both planes on Series X too).
+                if width_at == 0x654 && height_at == 0x658 && (w, h) != (3840, 2160) {
+                    write(block, 0x638, Kind::Bool, 1.0);
+                    write(block, 0x63C, Kind::U32, 3840.0);
+                    write(block, 0x640, Kind::U32, 2160.0);
+                }
             }
             Target::UpscalerScale
             | Target::Reflex

@@ -70,6 +70,14 @@ WAYLAND=1 HDR=off CONSOLE=series-s FSR_FG_VER=4 \
   ./launch-linux.sh
 ```
 
+#### Linux Runtime DLLs (FSR / DLSS)
+- **FSR Upscaler & Frame Generation:** Place the signed DLLs from the official **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases)** inside **`bin/fsr/`** at the project root (`launch-linux.sh` automatically sets `LARP_FSR_PATH` to `bin/fsr/`):
+  - `amd_fidelityfx_loader_dx12.dll`
+  - `amd_fidelityfx_upscaler_dx12.dll`
+  - `amd_fidelityfx_framegeneration_dx12.dll`
+  - *(Optional, AMD RDNA 4 / FSR 4)* `amdxcffx64.dll` in `bin/fsr/` (or `fsr4/`)
+- **DLSS (NVIDIA):** Place DLSS DLLs inside **`bin/dlss/`** at the project root (`launch-linux.sh` automatically sets `LARP_DLSS_PATH` to `bin/dlss/`).
+
 ### Windows x64 (Native)
 
 **GPU compatibility:** Works on **AMD (RDNA 2+)**, **NVIDIA (Turing / GTX 16 / RTX 20+)**, and **Intel Arc** (any D3D12 GPU with Mesh Shaders).
@@ -97,14 +105,18 @@ target\release\larp.exe run <game dir>\<the title's exe> --execute
 
 #### Windows Runtime DLLs (Optional but Recommended)
 - **Do not** copy the `vkd3d-proton/` folder on Windows (those DLLs are for Linux/Proton only; Windows uses native D3D12).
-- **FSR Upscaler & Frame Generation:** The title runs without extra DLLs in `native`/`taa` mode. To enable FSR 3/4 upscaling and Frame Generation on Windows, download the official **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases)** and place these signed DLLs next to `larp.exe`:
-  - `amd_fidelityfx_dx12.dll`
+- **FSR Upscaler & Frame Generation:** The title runs without extra DLLs in `native`/`taa` mode. To enable FSR 3/4 upscaling and Frame Generation on Windows, download the official **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases)**, place these signed DLLs in a folder (e.g. `bin\fsr\` at the project root), and set `LARP_FSR_PATH` to that folder:
+  - `amd_fidelityfx_loader_dx12.dll`
   - `amd_fidelityfx_upscaler_dx12.dll`
   - `amd_fidelityfx_framegeneration_dx12.dll`
+  ```powershell
+  $env:LARP_FSR_PATH = "$PWD\bin\fsr"
+  ```
 - **Windows 10 (older D3D12 runtime):** If your Windows 10 build lacks a recent D3D12 runtime, place the `D3D12\` folder (`D3D12Core.dll` / `d3d12SDKLayers.dll`) from the official **[Microsoft DirectX 12 Agility SDK](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12)** next to `larp.exe`. Windows 11 normally works out of the box.
 
 ### Useful Environment Variables
 - `FSR_FG_VER=4` (default) or `3` — switch between FSR 4.0.1 ML FG and FSR 3.1.6 FG.
+- `LARP_FSR_PATH` / `LARP_DLSS_PATH` — folder containing the FidelityFX (`amd_fidelityfx_loader_dx12.dll`) or DLSS runtime DLLs (`launch-linux.sh` sets these automatically to `bin/fsr/` and `bin/dlss/` when present).
 - `LARP_DENORMALS=flush` (default) or `0` — toggle MXCSR FTZ/DAZ on title threads.
 - `LARP_SKIP_EMPTY_LISTS=1` (default) or `0` — toggle empty host command list skipping.
 - `LARP_JOBPOOL_SCALE=4` (default, 2..64) or `1` — scales the title's parallel-for batch context pool at boot (prevents `0x80000003` at `title+0x8F67E7`).
